@@ -147,7 +147,7 @@ class QuickWizardEntry @Inject constructor(
             trend = true
         }
         val percentage = if (usePercentage() == DEFAULT) preferences.get(IntKey.OverviewBolusPercentage) else percentage()
-        return bolusWizardProvider.get().doCalc(
+        val wizard = bolusWizardProvider.get().doCalc(
             profile,
             profileName,
             tempTarget,
@@ -167,8 +167,12 @@ class QuickWizardEntry @Inject constructor(
             buttonText(),
             carbTime(),
             quickWizard = true,
-            positiveIOBOnly = uPositiveIOBOnly
+            positiveIOBOnly = uPositiveIOBOnly,
+            walkingSoon = useWalkingSoon() == YES
         ) //tbc, ok if only quickwizard, but if other sources elsewhere use Sources.QuickWizard
+        wizard.manualSplitBolusEnabled = useSplitBolus() == YES
+        wizard.manualSplitBolusIntervalMins = splitBolusIntervalMins()
+        return wizard
     }
 
     fun guid(): String = safeGetString(storage, "guid", "")
@@ -218,4 +222,10 @@ class QuickWizardEntry @Inject constructor(
     fun carbTime(): Int = safeGetInt(storage, "carbTime")
 
     fun useAlarm(): Int = safeGetInt(storage, "useAlarm", NO)
+
+    fun useWalkingSoon(): Int = safeGetInt(storage, "useWalkingSoon", NO)
+
+    fun useSplitBolus(): Int = safeGetInt(storage, "useSplitBolus", NO)
+
+    fun splitBolusIntervalMins(): Int = safeGetInt(storage, "splitBolusIntervalMins", 7)
 }

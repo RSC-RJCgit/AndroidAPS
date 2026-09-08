@@ -51,6 +51,7 @@ import app.aaps.core.interfaces.utils.Round
 import app.aaps.core.keys.BooleanKey
 import app.aaps.core.keys.DoubleKey
 import app.aaps.core.keys.IntKey
+import app.aaps.core.keys.LongNonKey
 import app.aaps.core.keys.IntentKey
 import app.aaps.core.keys.UnitDoubleKey
 import app.aaps.core.keys.interfaces.Preferences
@@ -321,7 +322,13 @@ open class OpenAPSAutoISFPlugin @Inject constructor(
         val mealData = iobCobCalculator.getMealDataWithWaitingForCalculationFinish()
         val iobData = iobArray[0]
         val profile_percentage = if (profile is ProfileSealed.EPS) profile.value.originalPercentage else 100
-        val microBolusAllowed = constraintsChecker.isSMBModeEnabled(ConstraintObject(tempBasalFallback.not(), aapsLogger)).also { inputConstraints.copyReasons(it) }.value()
+        val delayedBolusBlockUntil = preferences.get(LongNonKey.DelayedBolusBlockSmbUntil)
+        val microBolusAllowed = if (delayedBolusBlockUntil > dateUtil.now()) {
+            inputConstraints.copyReasons(ConstraintObject(false, aapsLogger).also { it.set(false, "Delayed bolus active — SMBs blocked until ${dateUtil.timeString(delayedBolusBlockUntil)}", this) })
+            false
+        } else {
+            constraintsChecker.isSMBModeEnabled(ConstraintObject(tempBasalFallback.not(), aapsLogger)).also { inputConstraints.copyReasons(it) }.value()
+        }
 
         if (autoIsfMode) {
             consoleError = mutableListOf()

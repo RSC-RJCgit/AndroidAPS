@@ -19,6 +19,7 @@ object BolusProgressData {
         delivered = 0.0
         bolusEnded = false
         stopPressed = false
+        followUpBolusCancelled = false
         status = ""
         wearStatus = ""
         percent = 0
@@ -58,4 +59,11 @@ object BolusProgressData {
      * set to true if user press STOP button
      */
     var stopPressed = false
+
+    /**
+     * Set when stop is pressed — prevents any scheduled follow-up doses from firing.
+     * Cleared when a new bolus starts via set(). See ScheduledDoseSupersession for the
+     * separate mechanism that detects a newer bolus/carbs entry.
+     */
+    var followUpBolusCancelled = false
 }

@@ -4,9 +4,11 @@ import android.annotation.SuppressLint
 import android.content.Context
 import android.text.Spanned
 import app.aaps.core.data.model.BCR
+import app.aaps.core.data.model.BS
 import app.aaps.core.data.model.RM
 import app.aaps.core.data.model.TE
 import app.aaps.core.data.model.TT
+import app.aaps.core.data.configuration.Constants
 import app.aaps.core.data.pump.defs.PumpDescription
 import app.aaps.core.data.time.T
 import app.aaps.core.data.ue.Action
@@ -28,8 +30,10 @@ import app.aaps.core.interfaces.plugin.ActivePlugin
 import app.aaps.core.interfaces.profile.Profile
 import app.aaps.core.interfaces.profile.ProfileFunction
 import app.aaps.core.interfaces.profile.ProfileUtil
+import app.aaps.core.interfaces.pump.BolusProgressData
 import app.aaps.core.interfaces.pump.DetailedBolusInfo
 import app.aaps.core.interfaces.pump.PumpSync
+import app.aaps.core.interfaces.pump.ScheduledDoseSupersession
 import app.aaps.core.interfaces.pump.defs.determineCorrectBolusStepSize
 import app.aaps.core.interfaces.queue.Callback
 import app.aaps.core.interfaces.queue.CommandQueue
@@ -39,10 +43,13 @@ import app.aaps.core.interfaces.rx.events.EventRefreshOverview
 import app.aaps.core.interfaces.ui.UiInteraction
 import app.aaps.core.interfaces.utils.DateUtil
 import app.aaps.core.interfaces.utils.DecimalFormatter
+import app.aaps.core.interfaces.utils.NoteTimestampAllocator
 import app.aaps.core.interfaces.utils.Round
 import app.aaps.core.keys.BooleanKey
+import app.aaps.core.keys.LongNonKey
 import app.aaps.core.keys.interfaces.Preferences
 import app.aaps.core.objects.constraints.ConstraintObject
+import app.aaps.core.objects.profile.ProfileSealed
 import app.aaps.core.objects.extensions.formatColor
 import app.aaps.core.objects.extensions.highValueToUnitsToString
 import app.aaps.core.objects.extensions.lowValueToUnitsToString
@@ -50,10 +57,14 @@ import app.aaps.core.objects.extensions.round
 import app.aaps.core.ui.dialogs.OKDialog
 import app.aaps.core.utils.HtmlHelper
 import app.aaps.core.utils.JsonHelper
+import android.os.Handler
+import android.os.Looper
 import java.util.Calendar
 import java.util.LinkedList
+import java.util.concurrent.atomic.AtomicBoolean
 import javax.inject.Inject
 import kotlin.math.abs
+import kotlin.math.ceil
 import kotlin.math.max
 import kotlin.math.min
 
@@ -87,14 +98,50 @@ class BolusWizard @Inject constructor(
         private set
     var ic = 0.0
         private set
+    // Set in doCalc() alongside ic -- see the "QuickWizard/wizard correction" comment there. >1.0 means
+    // the active profile is boosted above 100% and ic/sens above have already been recovered back to
+    // their base-100 values, NOT what the profile itself is actually running at. Exposed so the calc-info
+    // note can report it -- previously the boosted/recovered distinction was invisible from the outside.
+    var profileBaseScale = 1.0
+        private set
+    // Set in doCalc() -- true when the Recent50 mechanism silently halved insulinFromCarbsOnly (see that
+    // block's own doc comment). Does NOT show up in ic itself, so without this flag the calc-info note
+    // would report a carb ratio that doesn't match the insulin actually calculated from it.
+    var carbsHalvedByRecent50 = false
+        private set
     var glucoseStatus: GlucoseStatus? = null
         private set
+    // Snapshot of constraintChecker.getMaxBolusAllowed(), taken once at the top of confirmAndExecute()
+    // (see there) -- every split/calc-info decision after that point must read THIS, not query the
+    // constraint fresh. Real bug found 2026-08-30: WizardDialog's own max-bolus-override stepper writes
+    // DoubleKey.SafetyMaxBolus live so the OPEN dialog's own split preview reflects it, but that override
+    // is reverted in WizardDialog.onDestroy() -- which runs synchronously, immediately after
+    // confirmAndExecute() is called, well before the async command-queue callback that actually runs
+    // scheduleSplitProteinFatDoses()/builds the calc-info note. Any fresh re-query of the constraint from
+    // that callback therefore silently saw the REVERTED (pre-override) limit, so a raised-in-dialog max
+    // bolus had no effect on the real split decision or the saved calc info -- only on the previewed/
+    // delivered dose amount itself (insulinAfterConstraints, computed earlier via doCalc() while the
+    // override was still live). Defaults to Double.MAX_VALUE so an early exit path (e.g. protein/fat-only,
+    // never reaching confirmAndExecute()'s main branch) can't leave this at a stale small value.
+    private var maxBolusAllowedAtConfirm = Double.MAX_VALUE
     private var targetBGLow = 0.0
     private var targetBGHigh = 0.0
     private var bgDiff = 0.0
     var insulinFromBG = 0.0
         private set
     var insulinFromCarbs = 0.0
+        private set
+    // Decomposed halves of insulinFromCarbs (which is their sum) — exposed so callers (the reducedMode
+    // split-bolus check below, and WizardDialog's live max-bolus-override default) can compare protein's
+    // own contribution against carbs' own, without each needing to recompute carbs/ic and protein/25/ic
+    // separately.
+    var insulinFromCarbsOnly = 0.0
+        private set
+    var insulinFromProteinOnly = 0.0
+        private set
+    // Fat's own contribution — same pattern as protein: folded in as a carb-equivalent (fat/11, vs
+    // protein's fat/25) before dividing by IC, so it shares insulinFromCarbs' unit conversion.
+    var insulinFromFatOnly = 0.0
         private set
     var insulinFromBolusIOB = 0.0
         private set
@@ -112,6 +159,14 @@ class BolusWizard @Inject constructor(
         private set
 
     private var accepted = false
+    private val followUpSchedulingStarted = AtomicBoolean(false)
+
+    // Per-bolus split bolus settings (set by WizardDialog before confirmAndExecute)
+    var manualSplitBolusEnabled: Boolean = false
+    var manualSplitBolusIntervalMins: Int = 7
+    private var splitBolusScheduled = false  // guard against double-callback
+    private var proteinDoseScheduled = false // guard against double-callback (protein's single +120min dose)
+    private var fatDoseScheduled = false     // guard against double-callback (fat's single +180min dose)
 
     // Result
     var calculatedTotalInsulin: Double = 0.0
@@ -123,6 +178,17 @@ class BolusWizard @Inject constructor(
     var insulinAfterConstraints: Double = 0.0
         private set
     var calculatedPercentage: Int = 100
+    var hpSafetyApplied: Boolean = false
+    var hpSafetyOriginalDose: Double = 0.0
+    var hpSafetyAdjustedDose: Double = 0.0
+    var hpSafetyProjectedMmol: Double? = null
+    var hpSafetyCobDoseRemoved: Double = 0.0
+        private set
+    // Wizard rise boost (5 Sep 2026): calculator total ×1.33 when BGL > 8.0 mmol and
+    // Delta, SDelta, LDelta are all > 0.2 mmol.
+    var wizardRiseBoostApplied: Boolean = false
+        private set
+    var wizardRiseBoostOriginal: Double = 0.0
         private set
     var calculatedCorrection: Double = 0.0
         private set
@@ -132,6 +198,13 @@ class BolusWizard @Inject constructor(
     lateinit var profileName: String
     var tempTarget: TT? = null
     var carbs: Int = 0
+    // Protein input (grams), converted to a carb-equivalent (protein/25) and added on top of carbs for
+    // the insulinFromCarbs calculation only — the raw carbs field itself (what actually gets recorded
+    // on the delivered treatment) is untouched, so treatment history still reflects the real carbs eaten.
+    var protein: Int = 0
+    // Fat input (grams), converted to a carb-equivalent (fat/11) and added on top of carbs (and protein)
+    // for the insulinFromCarbs calculation only — same treatment as protein above, different divisor.
+    var fat: Int = 0
     var cob: Double = 0.0
     var bg: Double = 0.0
     private var correction: Double = 0.0
@@ -150,6 +223,13 @@ class BolusWizard @Inject constructor(
     private var quickWizard: Boolean = true
     var usePercentage: Boolean = false
     var positiveIOBOnly: Boolean = false
+    // "Walking soon" checkbox: forces the immediate dose to 50%, independent of and without touching
+    // usePercentage/totalPercentage/percentageCorrection, so the delayed-bolus fullRequired calculation
+    // (see the walkingSoon branch in commonProcessing()'s success callback) can keep reading those
+    // fields untouched and top up toward the user's own normal percentage rather than toward this
+    // override. See WizardDialog.kt for the pre-tick default (steps60>100 AND BGL<6.0, not
+    // rising fast).
+    var walkingSoon: Boolean = false
 
     fun doCalc(
         profile: Profile,
@@ -173,13 +253,18 @@ class BolusWizard @Inject constructor(
         usePercentage: Boolean = false,
         totalPercentage: Double = 100.0,
         quickWizard: Boolean = false,
-        positiveIOBOnly: Boolean = false
+        positiveIOBOnly: Boolean = false,
+        protein: Int = 0,
+        fat: Int = 0,
+        walkingSoon: Boolean = false
     ): BolusWizard {
 
         this.profile = profile
         this.profileName = profileName
         this.tempTarget = tempTarget
         this.carbs = carbs
+        this.protein = protein
+        this.fat = fat
         this.cob = cob
         this.bg = bg
         this.correction = correction
@@ -198,9 +283,19 @@ class BolusWizard @Inject constructor(
         this.usePercentage = usePercentage
         this.totalPercentage = totalPercentage
         this.positiveIOBOnly = positiveIOBOnly
+        this.walkingSoon = walkingSoon
+
+        // QuickWizard/wizard correction: when the ACTIVE profile percentage is above 100%, calculate
+        // the bolus on the 100% (base) profile instead of the boosted rates. The profile scales IC and
+        // ISF by 100/percentage, so multiplying both back by percentage/100 recovers the base values.
+        // Below 100% the profile is left as-is (only the boost case is capped, per request). This does
+        // NOT touch the user's manual percentageCorrection from the wizard dialog.
+        val activePct = if (profile is ProfileSealed.EPS) profile.value.originalPercentage else profile.percentage
+        val baseScale = if (activePct > 100) activePct / 100.0 else 1.0
+        profileBaseScale = baseScale
 
         // Insulin from BG
-        sens = profileUtil.fromMgdlToUnits(profile.getIsfMgdlForCarbs(dateUtil.now(), "BolusWizard", config, processedDeviceStatusData))
+        sens = profileUtil.fromMgdlToUnits(profile.getIsfMgdlForCarbs(dateUtil.now(), "BolusWizard", config, processedDeviceStatusData)) * baseScale
         targetBGLow = profileUtil.fromMgdlToUnits(profile.getTargetLowMgdl())
         targetBGHigh = profileUtil.fromMgdlToUnits(profile.getTargetHighMgdl())
         if (useTT && tempTarget != null) {
@@ -225,9 +320,24 @@ class BolusWizard @Inject constructor(
             }
         }
 
-        // Insulin from carbs
-        ic = profile.getIc()
-        insulinFromCarbs = carbs / ic
+        // Insulin from carbs — base-100 IC when the active profile is boosted (see baseScale above).
+        // Protein and fat are each computed as their own carb-equivalent (protein/25, fat/11) divided by
+        // IC, but are NO LONGER folded into insulinFromCarbs/calculatedTotalInsulin — they're delivered
+        // entirely separately, as their own single fixed-time doses (see the protein/fat scheduling in
+        // commonProcessing()'s success callback: one dose at +120min for protein, one at +180min for
+        // fat), independent of the immediate bolus and of the carb-split schedule below.
+        ic = profile.getIc() * baseScale
+        insulinFromCarbsOnly = carbs / ic
+        // Recent50 mechanism: see recent50ShouldReduceWizard(). Halves ONLY the carbs-driven portion
+        // (not protein/fat, correction, BG, trend, or COB). Same boolean later arms the delayed-bolus
+        // check; if it is false the wizard keeps full percent and IC.
+        carbsHalvedByRecent50 = recent50ShouldReduceWizard()
+        if (carbsHalvedByRecent50) {
+            insulinFromCarbsOnly /= 2.0
+        }
+        insulinFromProteinOnly = (protein / 25.0) / ic
+        insulinFromFatOnly = (fat / 11.0) / ic
+        insulinFromCarbs = insulinFromCarbsOnly
         insulinFromCOB = if (useCob) (cob / ic) else 0.0
 
         // Insulin from IOB
@@ -255,7 +365,11 @@ class BolusWizard @Inject constructor(
         // Total
         calculatedTotalInsulin = insulinFromBG + insulinFromTrend + insulinFromCarbs + calculatedTotalIOB + insulinFromCorrection + insulinFromSuperBolus + insulinFromCOB
 
-        val percentage = if (usePercentage) totalPercentage else percentageCorrection.toDouble()
+        // "Walking soon" override: force 50% for the immediate dose only. Deliberately does not touch
+        // usePercentage/totalPercentage/percentageCorrection themselves -- the delayed-bolus
+        // fullRequired calculation downstream reads those fields directly and needs them to still
+        // reflect the user's normal (non-overridden) percentage, not this one-off reduction.
+        val percentage = if (walkingSoon) 50.0 else (if (usePercentage) totalPercentage else percentageCorrection.toDouble())
 
         // Percentage adjustment
         totalBeforePercentageAdjustment = calculatedTotalInsulin
@@ -274,8 +388,63 @@ class BolusWizard @Inject constructor(
             calculatedCorrection = 0.0
         }
 
+        // Retrospective fast-rise bolus protection. Five days of AIV history (15-20 Aug 2026) contained
+        // 14 substantial IOB jumps; the only one matching all five gates below was the 20 Aug 08:49
+        // episode (BG 9.4, rise ~0.7 mmol/5m, IOB 2.30U, dose ~1.21U, projected HP ~5.9),
+        // followed by 3.6 mmol/L. The <10 mmol BG ceiling prevents this narrow rebound guard from
+        // reducing genuinely high-BG corrections; in the replay it excludes a non-hypo 11.0 mmol event.
+        // A 5.5 HP cutoff would have missed it. Keep the rule deliberately narrow: it is not a general
+        // meal-bolus reduction and never removes insulin for newly entered carbs. Existing COB-derived
+        // insulin is removed first, then the already percentage-adjusted proposal receives a further
+        // 25% reduction. The normal pump-step rounding and bolus constraints still run below.
+        val currentPositiveIob = (bolusIob.iob + basalIob.basaliob).coerceAtLeast(0.0)
+        val bgMgdl = if (bg > 0.0) profileUtil.convertToMgdl(bg, profile.units) else 0.0
+        val deltaMmol = (glucoseStatus?.delta ?: 0.0) * Constants.MGDL_TO_MMOLL
+        val shortDeltaMmol = (glucoseStatus?.shortAvgDelta ?: 0.0) * Constants.MGDL_TO_MMOLL
+        val longDeltaMmol = (glucoseStatus?.longAvgDelta ?: 0.0) * Constants.MGDL_TO_MMOLL
+        val projectedHp = if (bgMgdl > 0.0) {
+            bgMgdl * Constants.MGDL_TO_MMOLL - currentPositiveIob - calculatedTotalInsulin +
+                0.25 * min(deltaMmol, 0.0) + 0.25 * min(shortDeltaMmol, 0.0)
+        } else null
+        hpSafetyProjectedMmol = projectedHp
+        val strongRise = deltaMmol >= 0.6 && shortDeltaMmol >= 0.6
+        if (projectedHp != null && projectedHp <= 6.5 &&
+            bgMgdl * Constants.MGDL_TO_MMOLL < 10.0 && strongRise &&
+            currentPositiveIob >= 2.0 && calculatedTotalInsulin >= 0.75
+        ) {
+            hpSafetyOriginalDose = calculatedTotalInsulin
+            hpSafetyCobDoseRemoved = (insulinFromCOB * percentage / 100.0).coerceAtLeast(0.0)
+            calculatedTotalInsulin = ((calculatedTotalInsulin - hpSafetyCobDoseRemoved).coerceAtLeast(0.0) * 0.75)
+            hpSafetyAdjustedDose = calculatedTotalInsulin
+            hpSafetyApplied = true
+            aapsLogger.info(
+                LTag.CORE,
+                "Wizard HP safety: ${hpSafetyOriginalDose}U -> ${hpSafetyAdjustedDose}U, " +
+                    "projectedHP=$projectedHp, IOB=$currentPositiveIob, delta=$deltaMmol, " +
+                    "shortDelta=$shortDeltaMmol, removedCOB=${hpSafetyCobDoseRemoved}U"
+            )
+        }
+
+        // After percentage and HP safety: ×1.33 on the number the calculator would otherwise deliver.
+        // Wizard BG (not a second CGM read) for the 8.0 bar; CGM deltas for the three rise gates.
+        // Protein/fat delayed doses are not in calculatedTotalInsulin and stay unscaled.
+        if (calculatedTotalInsulin > 0.0 &&
+            bgMgdl * Constants.MGDL_TO_MMOLL > 8.0 &&
+            deltaMmol > 0.2 && shortDeltaMmol > 0.2 && longDeltaMmol > 0.2
+        ) {
+            wizardRiseBoostOriginal = calculatedTotalInsulin
+            calculatedTotalInsulin *= 1.33
+            wizardRiseBoostApplied = true
+            aapsLogger.info(
+                LTag.CORE,
+                "Wizard rise boost x1.33: ${wizardRiseBoostOriginal}U -> ${calculatedTotalInsulin}U, " +
+                    "bg=${bgMgdl * Constants.MGDL_TO_MMOLL} d=$deltaMmol sd=$shortDeltaMmol ld=$longDeltaMmol"
+            )
+        }
+
         val bolusStep = activePlugin.activePump.pumpDescription.bolusStep
         calculatedTotalInsulin = Round.roundTo(calculatedTotalInsulin, bolusStep)
+        if (hpSafetyApplied) hpSafetyAdjustedDose = calculatedTotalInsulin
 
         insulinAfterConstraints = constraintChecker.applyBolusConstraints(ConstraintObject(calculatedTotalInsulin, aapsLogger)).value()
 
@@ -283,8 +452,112 @@ class BolusWizard @Inject constructor(
         return this
     }
 
+    // Manual carb-split's/protein's/fat's projected future-split info (see WizardDialog's own live
+    // protein_fat_delay_info line — this is the same text, persisted into the calc-details snapshot below
+    // so it's still visible later from the Treatments list, not just while the wizard dialog itself is
+    // open). Deliberately built as a SEPARATE string appended only to the BolusCalculatorResult.note
+    // snapshot — this is a distinct, already-historical DB field shown read-only in WizardInfoDialog, not
+    // the live editable Notes box in WizardDialog (this@BolusWizard.notes itself is never touched).
+    // Carb-split's own entry mirrors scheduleSplitProteinFatDoses()'s exact gating condition — evaluated
+    // here BEFORE that function runs (createBolusCalculatorResult() is always called first, see call
+    // sites), purely as a projection: it doesn't schedule anything itself, just reports whether the
+    // manual "Split bolus every" setting will actually fire for this dose and at what interval, which was
+    // previously missing from the calc note entirely (only protein/fat @2h/@3h were shown).
+    private fun splitProjectionNote(): String {
+        val parts = mutableListOf<String>()
+        val schedulingPct = activeProfileSwitchPct()
+        val superBolusActive = loop.runningMode == RM.Mode.SUPER_BOLUS
+        // maxBolusAllowedAtConfirm, not a fresh query -- see its own doc comment for why a fresh call here
+        // would silently miss a live in-dialog max-bolus override.
+        val maxBolusAllowed = maxBolusAllowedAtConfirm
+        aapsLogger.info(
+            LTag.CORE,
+            "splitProjectionNote check: splitBolusScheduled=$splitBolusScheduled superBolusActive=$superBolusActive " +
+                "manualSplitBolusEnabled=$manualSplitBolusEnabled schedulingPct=$schedulingPct " +
+                "calculatedTotalInsulin=$calculatedTotalInsulin maxBolusAllowed=$maxBolusAllowed"
+        )
+        if (!splitBolusScheduled && !superBolusActive && manualSplitBolusEnabled &&
+            schedulingPct >= 100 && calculatedTotalInsulin > maxBolusAllowed
+        ) {
+            if (ceil(calculatedTotalInsulin / maxBolusAllowed).toInt() > 1) {
+                val residual = calculatedTotalInsulin - maxBolusAllowed
+                parts.add("Carb split ${decimalFormatter.to2Decimal(residual)}U every ${manualSplitBolusIntervalMins}min")
+            }
+        }
+        if (insulinFromProteinOnly > 0.0) parts.add("Protein ${decimalFormatter.to2Decimal(insulinFromProteinOnly)}U @2h")
+        if (insulinFromFatOnly > 0.0) parts.add("Fat ${decimalFormatter.to2Decimal(insulinFromFatOnly)}U @3h")
+        if (parts.isEmpty()) return ""
+        return parts.joinToString(" and ") + " split, less IOB rise"
+    }
+
+    // Added 2026-08-29, per explicit request: an UNCONDITIONAL calc-info line, appended to every note
+    // regardless of whether anything unusual is happening -- matches the calculator GUI's own
+    // always-visible checkboxes/limits, rather than only speaking up when a limit/feature actually
+    // engages (see splitProjectionNote() above for the richer, still-conditional detail on an ACTUAL
+    // split/protein/fat schedule -- this line's own "Split" field is a plain yes/no summary, not a
+    // replacement for that richer detail, and both can appear together).
+    //
+    // Delayed-bolus status here is a PREVIEW, using the identical trigger logic re-derived in
+    // commonProcessing()'s own success callback (delayedProfilePct/recent50Triggered there) -- computed
+    // independently because the real determination only happens after an async pump-delivery success
+    // callback, well after this note is already built and saved. The two can only diverge if
+    // profile%/automation state/BG changes in the brief gap between record creation and pump
+    // confirmation; the later, real determination is what actually governs behaviour regardless of what
+    // this preview says.
+    private fun alwaysShownCalcInfoNote(): String {
+        // maxBolusAllowedAtConfirm, not a fresh query -- see its own doc comment for why a fresh call here
+        // would silently miss a live in-dialog max-bolus override.
+        val maxBolusAllowed = maxBolusAllowedAtConfirm
+        val superBolusActive = loop.runningMode == RM.Mode.SUPER_BOLUS
+        val splitPending = !splitBolusScheduled && !superBolusActive && manualSplitBolusEnabled &&
+            activeProfileSwitchPct() >= 100 && calculatedTotalInsulin > maxBolusAllowed &&
+            ceil(calculatedTotalInsulin / maxBolusAllowed).toInt() > 1
+        val delayedProfilePctPreview = activeProfileSwitchPct()
+        val recent50TriggeredPreview = recent50ShouldReduceWizard()
+        val delayedWillFire = (insulinAfterConstraints > 0 || carbs > 0) &&
+            preferences.get(BooleanKey.WizardDelayedBolusEnabled) &&
+            (delayedProfilePctPreview == 50 || recent50TriggeredPreview || walkingSoon)
+        val delayedLabel = if (!delayedWillFire) {
+            "none"
+        } else {
+            // fullRequired mirrors DelayedBolusWorker's own formula exactly (see the real
+            // determination in commonProcessing()'s success callback) -- on the profile-50% path IC
+            // itself is already halved by the profile switch, so normal IC = 2x ic; on the other two
+            // paths ic was never touched. Schedule (10min x 8 attempts, up to 80min) is
+            // DelayedBolusWorker's own fixed poll -- see its companion object.
+            val triggerLabel = if (delayedProfilePctPreview == 50) "profile=50%" else if (recent50TriggeredPreview) "recent50Triggered" else "walkingSoon"
+            val normalIc = if (delayedProfilePctPreview == 50) ic / 2.0 else ic
+            val fullRequired = (carbs / normalIc + insulinFromBolusIOB) * percentageCorrection / 100.0
+            "pending($triggerLabel, given ${decimalFormatter.to2Decimal(insulinAfterConstraints)}U of ${decimalFormatter.to2Decimal(fullRequired)}U required, checks every 10min up to 80min)"
+        }
+        // IC/Profile% reporting -- added 2026-08-30 per explicit request: ic itself (set in doCalc()) is
+        // already "recovered" back to its base-100 value whenever the active profile is boosted above
+        // 100% (see profileBaseScale's own doc comment), and the separate Recent50 mechanism can halve
+        // the carbs-driven insulin WITHOUT touching ic at all -- so the plain ic number alone couldn't
+        // answer "was this actually a 130% profile, or a recent50 halving?" without these annotations.
+        val icAnnotations = mutableListOf<String>()
+        if (profileBaseScale != 1.0) icAnnotations.add("profile@${(profileBaseScale * 100).toInt()}%, recovered to base")
+        if (carbsHalvedByRecent50) icAnnotations.add("carbs halved: recent50")
+        val icText = "IC=${decimalFormatter.to2Decimal(ic)}" + if (icAnnotations.isNotEmpty()) " (${icAnnotations.joinToString("; ")})" else ""
+        return "MaxBolus ${decimalFormatter.to2Decimal(maxBolusAllowed)}U, $icText, Profile=${delayedProfilePctPreview}%, " +
+            "Exercise ${if (walkingSoon) "ON" else "off"}, Split ${if (splitPending) "pending" else "none"}, Delayed $delayedLabel"
+    }
+
     fun createBolusCalculatorResult(): BCR {
         val unit = profileFunction.getUnits()
+        val splitNote = splitProjectionNote()
+        val alwaysNote = alwaysShownCalcInfoNote()
+        val hpSafetyNote = if (hpSafetyApplied) {
+            "HP safety ${decimalFormatter.to2Decimal(hpSafetyOriginalDose)}U -> " +
+                "${decimalFormatter.to2Decimal(hpSafetyAdjustedDose)}U " +
+                "(projected HP ${hpSafetyProjectedMmol?.let { String.format("%.1f", it) } ?: "--"}, " +
+                "COB insulin removed ${decimalFormatter.to2Decimal(hpSafetyCobDoseRemoved)}U)"
+        } else ""
+        val riseBoostNote = if (wizardRiseBoostApplied) {
+            "Wz133 ${decimalFormatter.to2Decimal(wizardRiseBoostOriginal)}U -> " +
+                "${decimalFormatter.to2Decimal(calculatedTotalInsulin)}U (x1.33, BGL>8 + D/SD/LD>0.2)"
+        } else ""
+        val combinedNote = listOf(notes, alwaysNote, splitNote, hpSafetyNote, riseBoostNote).filter { it.isNotEmpty() }.joinToString("\n")
         return BCR(
             timestamp = dateUtil.now(),
             targetBGLow = profileUtil.convertToMgdl(targetBGLow, unit),
@@ -315,7 +588,7 @@ class BolusWizard @Inject constructor(
             totalInsulin = calculatedTotalInsulin,
             percentageCorrection = percentageCorrection,
             profileName = profileName,
-            note = notes
+            note = combinedNote
         )
     }
 
@@ -327,6 +600,16 @@ class BolusWizard @Inject constructor(
             actions.add(
                 rh.gs(app.aaps.core.ui.R.string.bolus) + ": " + rh.gs(app.aaps.core.ui.R.string.format_insulin_units, insulinAfterConstraints).formatColor
                     (context, rh, app.aaps.core.ui.R.attr.bolusColor) + pct
+            )
+        } else {
+            // Added 2026-08-22: the "Bolus:" line used to be omitted entirely when the calculated dose
+            // is exactly 0 -- silence, not an explicit statement, was the only signal. Other zero-dose
+            // paths in this file (insertZeroDoseTreatment, used by the delayed-bolus/split/protein-fat
+            // mechanisms) always leave an explanatory record; this makes the confirmation popup match
+            // that same "say it plainly" convention rather than just omitting the line.
+            actions.add(
+                rh.gs(app.aaps.core.ui.R.string.bolus) + ": " + rh.gs(app.aaps.core.ui.R.string.format_insulin_units, 0.0)
+                    .formatColor(context, rh, app.aaps.core.ui.R.attr.bolusColor)
             )
         }
         if (carbs > 0 && !advisor) {
@@ -360,6 +643,22 @@ class BolusWizard @Inject constructor(
                 rh.gs(app.aaps.core.ui.R.string.bolus_constraint_applied_warn, calculatedTotalInsulin, insulinAfterConstraints)
                     .formatColor(context, rh, app.aaps.core.ui.R.attr.warningColor)
             )
+        if (hpSafetyApplied) {
+            actions.add(
+                ("HP safety: ${decimalFormatter.to2Decimal(hpSafetyOriginalDose)}U reduced to " +
+                    "${decimalFormatter.to2Decimal(hpSafetyAdjustedDose)}U; projected HP " +
+                    "${hpSafetyProjectedMmol?.let { String.format("%.1f", it) } ?: "--"}; " +
+                    "COB insulin removed ${decimalFormatter.to2Decimal(hpSafetyCobDoseRemoved)}U")
+                    .formatColor(context, rh, app.aaps.core.ui.R.attr.warningColor)
+            )
+        }
+        if (wizardRiseBoostApplied) {
+            actions.add(
+                ("Wz133: ${decimalFormatter.to2Decimal(wizardRiseBoostOriginal)}U x1.33 -> " +
+                    "${decimalFormatter.to2Decimal(calculatedTotalInsulin)}U (BGL>8, D/SD/LD>0.2)")
+                    .formatColor(context, rh, app.aaps.core.ui.R.attr.infoColor)
+            )
+        }
         if (config.AAPSCLIENT && insulinAfterConstraints > 0)
             actions.add(rh.gs(app.aaps.core.ui.R.string.bolus_recorded_only).formatColor(context, rh, app.aaps.core.ui.R.attr.warningColor))
         if (useAlarm && !advisor && carbs > 0 && carbTime > 0)
@@ -388,7 +687,15 @@ class BolusWizard @Inject constructor(
     }
 
     fun confirmAndExecute(ctx: Context, quickWizardEntry: QuickWizardEntry? = null) {
-        if (calculatedTotalInsulin > 0.0 || carbs > 0.0) {
+        // Snapshot HERE, synchronously, before returning to the caller (WizardDialog's OK handler calls
+        // dismiss() immediately after this returns, which reverts any live max-bolus-override) -- see
+        // maxBolusAllowedAtConfirm's own doc comment for the real bug this fixes.
+        maxBolusAllowedAtConfirm = constraintChecker.getMaxBolusAllowed().value()
+        // insulinFromProteinOnly/insulinFromFatOnly are deliberately excluded from calculatedTotalInsulin
+        // (see their own doc comments) — but a protein-only or fat-only entry (no carbs, no other
+        // component) still needs to reach commonProcessing() below to schedule its delayed dose, or it
+        // silently falls into the "no action selected" branch and the previewed dose never gets scheduled.
+        if (calculatedTotalInsulin > 0.0 || carbs > 0.0 || insulinFromProteinOnly > 0.0 || insulinFromFatOnly > 0.0) {
             if (accepted) {
                 aapsLogger.debug(LTag.UI, "guarding: already accepted")
                 return
@@ -407,6 +714,15 @@ class BolusWizard @Inject constructor(
             else
                 commonProcessing(ctx, quickWizardEntry)
         } else {
+            // Record zero bolus + wizard result — shows on graph and syncs to NS (e.g. IOB covered BG)
+            val zeroBolus = BS(
+                timestamp = dateUtil.now(),
+                amount = 0.0,
+                type = BS.Type.NORMAL,
+                notes = notes?.ifEmpty { "Wizard: 0U (IOB/COB covered)" } ?: "Wizard: 0U (IOB/COB covered)"
+            )
+            persistenceLayer.insertOrUpdateBolus(zeroBolus, Action.BOLUS, Sources.WizardDialog, zeroBolus.notes).blockingGet()
+            persistenceLayer.insertOrUpdateBolusCalculatorResult(createBolusCalculatorResult()).blockingGet()
             OKDialog.show(ctx, rh.gs(app.aaps.core.ui.R.string.boluswizard), rh.gs(app.aaps.core.ui.R.string.no_action_selected))
         }
     }
@@ -467,6 +783,16 @@ class BolusWizard @Inject constructor(
         if (percentageCorrection != 100) {
             message += "\n" + rh.gs(app.aaps.core.ui.R.string.wizard_explain_percent, totalBeforePercentageAdjustment, percentageCorrection, calculatedTotalInsulin)
         }
+        if (hpSafetyApplied) {
+            message += "\nHP safety: ${decimalFormatter.to2Decimal(hpSafetyOriginalDose)}U -> " +
+                "${decimalFormatter.to2Decimal(hpSafetyAdjustedDose)}U, projected HP " +
+                "${hpSafetyProjectedMmol?.let { String.format("%.1f", it) } ?: "--"}, " +
+                "COB insulin removed ${decimalFormatter.to2Decimal(hpSafetyCobDoseRemoved)}U"
+        }
+        if (wizardRiseBoostApplied) {
+            message += "\nWz133: ${decimalFormatter.to2Decimal(wizardRiseBoostOriginal)}U x1.33 -> " +
+                "${decimalFormatter.to2Decimal(calculatedTotalInsulin)}U (BGL>8, D/SD/LD>0.2)"
+        }
         return message
     }
 
@@ -478,7 +804,8 @@ class BolusWizard @Inject constructor(
 
         val confirmMessage = confirmMessageAfterConstraints(ctx, advisor = false, quickWizardEntry)
         OKDialog.showConfirmation(ctx, rh.gs(app.aaps.core.ui.R.string.boluswizard), confirmMessage, {
-            if (insulinAfterConstraints > 0 || carbs > 0) {
+            // Same protein/fat-only fix as confirmAndExecute()'s own guard above.
+            if (insulinAfterConstraints > 0 || carbs > 0 || insulinFromProteinOnly > 0.0 || insulinFromFatOnly > 0.0) {
                 if (useSuperBolus) {
                     if (loop.allowedNextModes().contains(RM.Mode.SUPER_BOLUS)) {
                         loop.handleRunningModeChange(
@@ -518,7 +845,17 @@ class BolusWizard @Inject constructor(
                     glucoseType = TE.MeterType.MANUAL
                     carbsTimestamp = now + T.mins(this@BolusWizard.carbTime.toLong()).msecs()
                     bolusCalculatorResult = createBolusCalculatorResult()
-                    notes = this@BolusWizard.notes
+                    // Added 2026-08-22: auto-append an explanatory note when the calculated dose is
+                    // exactly 0 (carbs-only outcome), matching insertZeroDoseTreatment's convention
+                    // elsewhere in this file (e.g. "Db30: 0U (IOB rose 0.45U)") -- previously this path's
+                    // notes field was left as whatever the user typed (usually nothing), so a carbs-only
+                    // record left no trail explaining that a Wizard calculation ran and concluded zero.
+                    notes = this@BolusWizard.notes +
+                        (if (wizardRiseBoostApplied) " Wz133" else "") +
+                        if (insulinAfterConstraints == 0.0) " Wizard: 0U calculated" else ""
+                    // Real delivery path (insulin and/or carbs to actually record/deliver). Protein/fat-only
+                    // entries (insulin==0 && carbs==0) deliberately do NOT take this branch — see the
+                    // else-if below for why.
                     if (insulin > 0 || carbs > 0) {
                         val action = when {
                             insulinAfterConstraints == 0.0 -> Action.CARBS
@@ -540,19 +877,558 @@ class BolusWizard @Inject constructor(
                             override fun run() {
                                 if (!result.success) {
                                     uiInteraction.runAlarm(result.comment, rh.gs(app.aaps.core.ui.R.string.treatmentdeliveryerror), app.aaps.core.ui.R.raw.boluserror)
-                                } else if (useAlarm && carbs > 0 && carbTime > 0) {
-                                    automation.scheduleTimeToEatReminder(T.mins(carbTime.toLong()).secs().toInt())
+                                } else {
+                                    if (useAlarm && carbs > 0 && carbTime > 0) {
+                                        automation.scheduleTimeToEatReminder(T.mins(carbTime.toLong()).secs().toInt())
+                                    }
+                                    // Schedule the DELAYED BOLUS (not the equal-parts split bolus) when enabled and
+                                    // EITHER profile is 50%, OR recent50ShouldReduceWizard() (LowBG=50recent /
+                                    // BG<5.0mmol, AND still falling — see that helper). Re-checked live here rather
+                                    // than carried via a stored flag, same as delayedProfilePct itself is re-derived
+                                    // live rather than remembered from the calc step above. The SMB preference is
+                                    // deliberately NOT a gate (that was the original spec's error): instead SMBs
+                                    // are actively blocked below for the delayed-check window, so the delayed
+                                    // dose and SMBs can never double-dose. Also scheduled when the immediate dose
+                                    // is 0 but carbs were entered (e.g. IOB swallowed the 50% dose).
+                                    // Must use activeProfileSwitchPct(), not profile?.percentage directly:
+                                    // when the active profile is a ProfileSealed.EPS, .percentage is always
+                                    // 100 (baked into the rates) — see activeProfileSwitchPct()'s own comment
+                                    // below. Using the raw property here silently missed every EPS-backed 50%
+                                    // switch (confirmed via log: a 2026-07-25 delayed bolus never scheduled
+                                    // because of exactly this — the adjacent EqualSplitBolus log line in the
+                                    // same callback correctly read profilePct=50/type=EPS at the same instant).
+                                    val delayedProfilePct = activeProfileSwitchPct()
+                                    val recent50Triggered = recent50ShouldReduceWizard()
+                                    // walkingSoon (see doCalc's own comment): a third, independent way to qualify
+                                    // for this same delayed-check path. Its own 50% reduction happened via the
+                                    // `percentage` override in doCalc, not via profile or carbs-only halving, so
+                                    // it needs no special-casing in fullRequired below -- percentageCorrection and
+                                    // ic are both already untouched/normal on this path.
+                                    if ((insulinAfterConstraints > 0 || carbs > 0) &&
+                                        preferences.get(BooleanKey.WizardDelayedBolusEnabled) &&
+                                        (delayedProfilePct == 50 || recent50Triggered || walkingSoon)
+                                    ) {
+                                        // FullRequired uses normal IC. On the profile-50% path, ic itself is
+                                        // already halved by the profile switch, so normal IC = 2x ic. On the
+                                        // recent50Triggered path, ic was never touched (only insulinFromCarbsOnly
+                                        // was manually halved above), so ic is already the normal one.
+                                        val normalIc = if (delayedProfilePct == 50) ic / 2.0 else ic
+                                        val fullRequired = (carbs / normalIc + insulinFromBolusIOB) * percentageCorrection / 100.0
+                                        // Block SMBs for the whole delayed-check window (8 × 10 min + margin).
+                                        // DelayedBolusWorker releases the block early on delivery/give-up/cancel.
+                                        // Must stay in lock-step with DelayedBolusWorker's own max-attempts (8):
+                                        // if this were shorter, SMBs would resume mid-window while the delayed
+                                        // dose could still land later, risking a double-dose neither side accounts for.
+                                        preferences.put(LongNonKey.DelayedBolusBlockSmbUntil, dateUtil.now() + T.mins(85).msecs())
+                                        val triggerLabel = if (delayedProfilePct == 50) "profile=50%" else if (recent50Triggered) "recent50Triggered" else "walkingSoon"
+                                        // originalCarbs/originalIob (added 2026-08-26): captured HERE, at the moment of the
+                                        // original bolus, so DelayedBolusWorker can later tell how much of this carb estimate
+                                        // and pre-existing IOB has already been covered by the time it actually fires -- see
+                                        // that worker's own class doc for the full reasoning.
+                                        val originalIob = iobCobCalculator.calculateIobFromBolus().iob +
+                                            iobCobCalculator.calculateIobFromTempBasalsIncludingConvertedExtended().basaliob
+                                        aapsLogger.info(LTag.CORE, "Delayed bolus: scheduling WorkManager — $triggerLabel dose=${insulinAfterConstraints}U fullRequired=${fullRequired}U (normalIC=$normalIc IOB=${insulinFromBolusIOB}U pct=${percentageCorrection}%), SMBs blocked 85 min")
+                                        DelayedBolusWorker.enqueue(ctx, insulinAfterConstraints, fullRequired, attempt = 1, originalCarbs = carbs, originalIob = originalIob)
+                                        // Careportal marker: delayed-bolus onset (checks follow as Db10/Db20/.../Db80)
+                                        // NoteTimestampAllocator.next() — see its own doc comment: guards against
+                                        // this note silently losing a same-millisecond dedup race to some other
+                                        // note created in the same cycle (insertPumpTherapyEventIfNewByTimestamp
+                                        // dedupes purely on (type, timestamp), not note text).
+                                        persistenceLayer.insertPumpTherapyEventIfNewByTimestamp(
+                                            therapyEvent = TE(
+                                                timestamp = NoteTimestampAllocator.next(dateUtil.now()),
+                                                type = TE.Type.NOTE,
+                                                glucoseUnit = profileFunction.getUnits()
+                                            ).also {
+                                                it.note = "Db0"
+                                                it.duration = T.mins(5).msecs()
+                                            },
+                                            action = Action.CAREPORTAL,
+                                            source = if (quickWizard) Sources.QuickWizard else Sources.WizardDialog,
+                                            note = "Delayed bolus scheduled",
+                                            listValues = listOf()
+                                        ).blockingGet()
+                                    }
+                                    scheduleSplitProteinFatDoses()
                                 }
                             }
                         })
+                    } else if (insulinFromProteinOnly > 0.0 || insulinFromFatOnly > 0.0) {
+                        // Protein/fat only — nothing to actually deliver right now (0U insulin, 0 carbs), so
+                        // deliberately skip commandQueue.bolus() entirely: calling it with an empty
+                        // DetailedBolusInfo drives the real pump-delivery UI (BolusProgressDialog), which has
+                        // no defined behavior for "deliver 0 units" and hangs, requiring a force-stop to
+                        // recover. Go straight to scheduling instead — there's no immediate treatment to log.
+                        scheduleSplitProteinFatDoses()
                     }
                     bolusCalculatorResult?.let { persistenceLayer.insertOrUpdateBolusCalculatorResult(it).blockingGet() }
+                    // Record zero bolus on graph/NS when insulin is 0 (e.g. IOB covers BG, only carbs logged)
+                    if (insulinAfterConstraints == 0.0) {
+                        val zeroBolus = BS(
+                            timestamp = now,
+                            amount = 0.0,
+                            type = BS.Type.NORMAL,
+                            notes = notes?.ifEmpty { "Wizard: 0U (IOB covered)" } ?: "Wizard: 0U (IOB covered)"
+                        )
+                        persistenceLayer.insertOrUpdateBolus(zeroBolus, Action.BOLUS, Sources.WizardDialog, zeroBolus.notes).blockingGet()
+                    }
                 }
             }
             if (quickWizardEntry != null) {
                 scheduleECarbsFromQuickWizard(ctx, quickWizardEntry)
             }
         })
+    }
+
+    // Carb-split bolus: profile% at or above 100 (a boosted profile still needs its correctly-scaled,
+    // larger recalculated dose split if it exceeds maxBolus — excluding >100 was a bug, not intentional;
+    // only a REDUCED profile, where the assumptions this recalculation relies on don't hold, should be
+    // excluded), total > maxBolus, enabled per-bolus. SMBs are never blocked here — the old
+    // equal-parts/SplitBolusBlockSmbUntil mode is gone entirely; every split is BG-gated and
+    // IOB-delta-sized instead (see scheduleReducedPartsSplitBolus). Also schedules protein's/fat's own
+    // single delayed doses. Extracted into its own function so it can be called either from
+    // commandQueue.bolus()'s success callback (a real immediate delivery/carbs-record happened), or
+    // directly, synchronously, for a protein/fat-only entry that never goes through commandQueue.bolus()
+    // at all (see the call sites in commonProcessing()).
+    private fun scheduleSplitProteinFatDoses() {
+        // A combined insulin/carbs entry can report success from both pump delivery and
+        // asynchronous carb persistence. Claim this confirmation once, before bumping the
+        // supersession token, so its second callback cannot cancel its own pending doses.
+        if (!followUpSchedulingStarted.compareAndSet(false, true)) {
+            aapsLogger.debug(LTag.CORE, "SplitBolus: duplicate scheduling callback ignored")
+            return
+        }
+        val schedulingPct = activeProfileSwitchPct()
+        // Superbolus (this wizard's own useSuperBolus above, OR any other still-active one) blocks
+        // carb-split/protein/fat scheduling entirely — a superbolus already bakes in its own specific 2h
+        // TBR-suspension tradeoff; layering split/delayed doses on top of that window risks over-delivery
+        // neither side accounts for.
+        val superBolusActive = loop.runningMode == RM.Mode.SUPER_BOLUS
+        // Claims this confirmation's own supersession token — see ScheduledDoseSupersession's own doc
+        // comment. Bumping here (rather than only reading it) means THIS confirmation also retires any
+        // earlier still-pending schedule (from a previous wizard confirm, a manual bolus via InsulinDialog,
+        // or carbs entered via CarbsDialog), not just the reverse.
+        val myScheduleToken = ScheduledDoseSupersession.bump()
+        // IOB right before THIS (the first/immediate) dose, from doCalc()'s own fields.
+        val iobBeforeFirstDose = insulinFromBolusIOB + insulinFromBasalIOB
+        // Sum of everything actually scheduled below (carb-split residual, protein, fat) — used for the
+        // single combined CarePortal note after all three checks, so it only counts what really got
+        // scheduled, not just what was calculated.
+        var totalProjectedFutureSplitDoses = 0.0
+        // Human-readable detail per component actually scheduled below — joined into the combined note's
+        // full audit text (User Entry log) so it says WHAT/WHEN, not just that something was scheduled.
+        val noteDetails = mutableListOf<String>()
+        // maxBolusAllowedAtConfirm, not a fresh query -- this callback runs asynchronously, after
+        // WizardDialog has already been dismissed and reverted any live max-bolus-override the user set
+        // via its own stepper; a fresh query here would silently use the pre-override limit instead,
+        // triggering (or missing) a split against a number the user never actually confirmed against.
+        if (!splitBolusScheduled &&
+            !superBolusActive &&
+            manualSplitBolusEnabled &&
+            schedulingPct >= 100 &&
+            calculatedTotalInsulin > maxBolusAllowedAtConfirm
+        ) {
+            splitBolusScheduled = true
+            val maxPart = maxBolusAllowedAtConfirm
+            val intervalMins = manualSplitBolusIntervalMins
+            val numParts = ceil(calculatedTotalInsulin / maxPart).toInt()
+            if (numParts > 1) {
+                val residual = calculatedTotalInsulin - maxPart // part 1 (100% of maxPart) already delivered synchronously above
+                // Becomes the baseline the first scheduled split's IOB-delta is measured against once
+                // maxPart (this dose) is added to it, matching "gap start = IOB before a dose + that dose's
+                // own amount" throughout.
+                aapsLogger.info(
+                    LTag.CORE,
+                    "ReducedSplitBolus: residual ${residual}U, first scheduled part starts from ${maxPart}U every ${intervalMins}min, SMBs allowed, BG- and IOBdelta-gated"
+                )
+                scheduleReducedPartsSplitBolus(residual, maxPart, iobBeforeFirstDose + maxPart, intervalMins, schedulingPct, myScheduleToken)
+                totalProjectedFutureSplitDoses += residual
+                noteDetails.add("carb split ${decimalFormatter.to2Decimal(residual)}U every ${intervalMins}min")
+            }
+        }
+        // Shared baseline for protein's/fat's OWN IOB-delta reduction: IOB right after the actual
+        // delivered immediate dose (insulinAfterConstraints — carbs/BG/etc only, since protein/fat are
+        // excluded from it) joined the pool. A lot of SMBs firing between now and each one's own
+        // +120/+180min delivery point can already cover much of the anticipated protein/fat-driven rise —
+        // see scheduleSingleDelayedDose.
+        val iobBaselineForDelayedDoses = iobBeforeFirstDose + insulinAfterConstraints
+        // Protein: one single dose at +120min. Decoupled from manualSplitBolusEnabled (the "Split bolus
+        // every" checkbox) entirely — fires whenever protein was entered, regardless of whether
+        // carb-splitting is enabled/needed for this bolus — its own amount, its own timing, its own gate.
+        // Still requires schedulingPct >= 100, same reasoning as carb-splits: at any other percentage the
+        // carb-equivalent this amount was computed from no longer reflects reality.
+        if (!proteinDoseScheduled && !superBolusActive && schedulingPct >= 100 && insulinFromProteinOnly > 0.0) {
+            proteinDoseScheduled = true
+            aapsLogger.info(LTag.CORE, "DelayedDose(protein): scheduling ${insulinFromProteinOnly}U at +120min, BG- and IOBdelta-gated")
+            scheduleSingleDelayedDose(insulinFromProteinOnly, 120, "protein", schedulingPct, iobBaselineForDelayedDoses, myScheduleToken)
+            totalProjectedFutureSplitDoses += insulinFromProteinOnly
+            noteDetails.add("protein ${decimalFormatter.to2Decimal(insulinFromProteinOnly)}U at +120min")
+        }
+        // Fat: one single dose at +180min. Same decoupling/preconditions as protein above — fully
+        // independent of the carb-split schedule and of protein's own dose.
+        if (!fatDoseScheduled && !superBolusActive && schedulingPct >= 100 && insulinFromFatOnly > 0.0) {
+            fatDoseScheduled = true
+            aapsLogger.info(LTag.CORE, "DelayedDose(fat): scheduling ${insulinFromFatOnly}U at +180min, BG- and IOBdelta-gated")
+            scheduleSingleDelayedDose(insulinFromFatOnly, 180, "fat", schedulingPct, iobBaselineForDelayedDoses, myScheduleToken)
+            totalProjectedFutureSplitDoses += insulinFromFatOnly
+            noteDetails.add("fat ${decimalFormatter.to2Decimal(insulinFromFatOnly)}U at +180min")
+        }
+        // Single combined CarePortal note marking that split/protein/fat dosing was just scheduled, with
+        // the total amount still to come (e.g. "S1.30") — separate from each individual part's own
+        // delivered-treatment note, so there's one visible marker at the moment of scheduling itself, not
+        // just after each part lands.
+        if (totalProjectedFutureSplitDoses > 0.0) {
+            persistenceLayer.insertPumpTherapyEventIfNewByTimestamp(
+                therapyEvent = TE(
+                    // NoteTimestampAllocator.next() — see cancelDoseNote's own comment on why a bare
+                    // dateUtil.now() risks silently losing this note to a same-millisecond dedup collision.
+                    timestamp = NoteTimestampAllocator.next(dateUtil.now()),
+                    type = TE.Type.NOTE,
+                    glucoseUnit = profileFunction.getUnits()
+                ).also {
+                    it.note = "S${decimalFormatter.to2Decimal(totalProjectedFutureSplitDoses)}"
+                    it.duration = T.mins(1).msecs()
+                },
+                action = Action.CAREPORTAL,
+                source = if (quickWizard) Sources.QuickWizard else Sources.WizardDialog,
+                note = "Split/protein/fat dosing scheduled: " + noteDetails.joinToString(", "),
+                listValues = listOf()
+            ).blockingGet()
+        }
+    }
+
+    // Recent50 delayed-bolus / carb-halving gate. Already associated (kept):
+    //   - not used when the running profile is already 50% (that path halves via doubled IC;
+    //     stacking both would quarter the meal)
+    //   - LowBG=50recent, OR wizard BG < 5.0 mmol with delta <= 0
+    //   - delayed-bolus master switch and (insulin or carbs) are applied by the callers
+    // Added 2026-09-04: also BGL < 6.5 mmol and Delta, SDelta, LDelta all < -0.1 mmol.
+    // Otherwise leftover 50recent after BG has recovered still delayed the meal and halved
+    // carbs; callers then keep full percent and IC.
+    private fun recent50ShouldReduceWizard(): Boolean {
+        if (activeProfileSwitchPct() == 50) return false
+        val gs = glucoseStatus
+        val recent50OrLowFlat =
+            bg > 0 && profileUtil.convertToMgdl(bg, profile.units) < 90.0 /* 5.0 mmol */ && (gs?.delta ?: 0.0) <= 0.0
+        if (!recent50OrLowFlat) return false
+        if (gs == null) return false
+        val bgMgdl = if (bg > 0) profileUtil.convertToMgdl(bg, profile.units) else gs.glucose
+        val fallingMgdl = -0.1 * Constants.MMOLL_TO_MGDL
+        return bgMgdl < 6.5 * Constants.MMOLL_TO_MGDL &&
+            gs.delta < fallingMgdl &&
+            gs.shortAvgDelta < fallingMgdl &&
+            gs.longAvgDelta < fallingMgdl
+    }
+
+    // Returns the active profile switch percentage. EPS bakes percentage into rates (pct=100),
+    // so we must read originalPercentage from the raw EPS value — same approach as OpenAPSAutoISFPlugin.
+    private fun activeProfileSwitchPct(): Int {
+        val profile = profileFunction.getProfile()
+        val pct = if (profile is ProfileSealed.EPS) profile.value.originalPercentage else profile?.percentage ?: 100
+        aapsLogger.info(LTag.CORE, "SplitBolus: profilePct=$pct (type=${profile?.javaClass?.simpleName})")
+        return pct
+    }
+
+    // Live total active insulin (bolus + basal IOB), matching the same calculation doCalc() itself uses
+    // for insulinFromBolusIOB/insulinFromBasalIOB, but re-fetched fresh at scheduling-check time rather
+    // than the wizard's own calc-time snapshot — needed for the IOB-delta split-sizing check below.
+    private fun currentTotalIob(): Double {
+        val bolusIob = iobCobCalculator.calculateIobFromBolus().round()
+        val basalIob = iobCobCalculator.calculateIobFromTempBasalsIncludingConvertedExtended().round()
+        return bolusIob.iob + basalIob.basaliob
+    }
+
+    // True if the pump itself reports being suspended (not delivering insulin) — checked fresh at
+    // delivery time, same pattern as the other gates. Deliberately does NOT also check
+    // loop.runningMode.isSuspended() — that also covers RM.Mode.SUPER_BOLUS, which this same wizard can
+    // itself set as a normal, non-alarming part of a superbolus-enabled delivery (see useSuperBolus
+    // above), so using it here would false-positive and cancel every split/delayed dose whenever a
+    // legitimate superbolus is in progress.
+    private fun pumpUnavailable(): Boolean = activePlugin.activePump.isSuspended()
+
+    // Creates a CarePortal note marking that a pending split/protein/fat dose was cancelled — the
+    // counterpart to the "S<amount>" note created when the schedule was first set (see commonProcessing()),
+    // so both the start and any early end of a split/delayed-dose sequence are visible on the graph/
+    // history. `amount` is whatever's being dropped (the carb-split's remaining residual, or the
+    // protein/fat dose itself); `reason` is a short human-readable description, kept out of the compact
+    // on-graph label but included in the audit-log note visible in NS/UE history.
+    // NoteTimestampAllocator.next() (not a bare dateUtil.now()) — insertPumpTherapyEventIfNewByTimestamp's
+    // dedup check keys purely on (type, timestamp), not note text, so this note could otherwise silently
+    // lose a same-millisecond collision to any other note created elsewhere in the same processing cycle,
+    // with no error anywhere to indicate it happened.
+    private fun cancelDoseNote(amount: Double, reason: String) {
+        persistenceLayer.insertPumpTherapyEventIfNewByTimestamp(
+            therapyEvent = TE(
+                timestamp = NoteTimestampAllocator.next(dateUtil.now()),
+                type = TE.Type.NOTE,
+                glucoseUnit = profileFunction.getUnits()
+            ).also {
+                it.note = "C${decimalFormatter.to2Decimal(amount)}" // e.g. "C1.30" — 5 chars, matches the graph's 5-char note truncation
+                it.duration = T.mins(1).msecs()
+            },
+            action = Action.CAREPORTAL,
+            source = if (quickWizard) Sources.QuickWizard else Sources.WizardDialog,
+            note = "Split/protein/fat dose cancelled: $reason",
+            listValues = listOf()
+        ).blockingGet()
+    }
+
+    // Explicit 0U bolus treatment for a split/delayed dose that calculated out to <=0 (IOB rose enough
+    // to fully absorb it) — same "record a visible 0U entry" pattern confirmAndExecute()'s own overall
+    // zero-total branch already uses above, so a calculated-zero part is visually consistent with a
+    // calculated-zero whole wizard result: both show as a real 0U treatment, not just a cancel note.
+    // Deliberately a plain DB insert (persistenceLayer.insertOrUpdateBolus), not commandQueue.bolus() —
+    // there's nothing to actually command the pump to deliver for 0U. Called ALONGSIDE cancelDoseNote()
+    // at the call site, not instead of it — the cancel note (with its own reason) still marks that the
+    // REMAINING residual/dose was dropped; this only additionally marks that THIS part's own calculated
+    // amount was zero.
+    private fun insertZeroDoseTreatment(label: String, iobIncrease: Double) {
+        val zeroNote = "$label: 0U (IOB rose ${decimalFormatter.to2Decimal(iobIncrease)}U)"
+        val zeroBolus = BS(timestamp = dateUtil.now(), amount = 0.0, type = BS.Type.NORMAL, notes = zeroNote)
+        persistenceLayer.insertOrUpdateBolus(zeroBolus, Action.BOLUS, Sources.WizardDialog, zeroNote).blockingGet()
+    }
+
+    // Reduced/gated carb-split delivery. Every part is gated before delivery on: not cancelled (either by
+    // an explicit stop press, OR by a newer bolus/carbs entry superseding this schedule — see
+    // ScheduledDoseSupersession), profile% still >=100, pump not suspended, AND a live BG safety check
+    // (>=7.0mmol, not falling on either delta). An unsafe BG result is checked at three consecutive
+    // split intervals: the first two unsafe checks defer the part by another full configured interval;
+    // only the third consecutive unsafe check cancels all further parts. SMBs are never
+    // blocked (the old equal-parts/SplitBolusBlockSmbUntil mode is gone entirely).
+    //
+    // Dose sizing is IOB-delta driven: iobBaselineForNextGap is "IOB right before the previous dose was
+    // given, plus that dose's own amount" (i.e. IOB right AFTER the previous dose joined the pool). At
+    // delivery time, iobIncrease = max(0, liveIob - iobBaselineForNextGap) — only a genuine rise counts;
+    // if IOB net fell during the gap (decay outpacing anything new), the dose stays at previousPartDose,
+    // never gets boosted. thisDose = previousPartDose - iobIncrease; if that's <=0, this interval is
+    // skipped and retried at the next one (IOB may have risen only temporarily, e.g. from an SMB, and
+    // decayed back down by then) rather than dropping the whole remaining residual outright.
+    //
+    // retryDeadline bounds ALL soft-retry paths (missing data, IOB-rose skip) to 60 minutes from the
+    // FIRST call (computed once, threaded unchanged through every recursive call) — past that, a stale
+    // bolus intent gets abandoned for good rather than firing hours later into a very different
+    // situation. The hard-stop conditions above (explicit cancel, superseded, profile switch, pump
+    // unavailable and superbolus) end the schedule immediately. A genuinely unsafe BG reading is
+    // allowed the three interval checks described above, still bounded by the same overall deadline.
+    private fun scheduleReducedPartsSplitBolus(
+        remainingResidual: Double, previousPartDose: Double, iobBaselineForNextGap: Double, intervalMins: Int, schedulingPct: Int, myScheduleToken: Long,
+        deliverAt: Long = dateUtil.now() + T.mins(intervalMins.toLong()).msecs(),
+        retryDeadline: Long = dateUtil.now() + T.mins(60).msecs(),
+        consecutiveUnsafeChecks: Int = 0
+    ) {
+        if (remainingResidual <= 0) return
+        val pollMs = T.mins(2).msecs()
+        val delayMs = min(pollMs, max(1000L, deliverAt - dateUtil.now()))
+        aapsLogger.debug(LTag.CORE, "ReducedSplitBolus: scheduling next part in ${delayMs / 1000}s, remaining residual ${remainingResidual}U, deliverAt=${dateUtil.timeString(deliverAt)}")
+        Handler(Looper.getMainLooper()).postDelayed({
+            if (BolusProgressData.followUpBolusCancelled) {
+                aapsLogger.info(LTag.CORE, "ReducedSplitBolus: bolus was stopped — cancelling remaining ${remainingResidual}U")
+                cancelDoseNote(remainingResidual, "bolus stopped")
+                return@postDelayed
+            }
+            if (!ScheduledDoseSupersession.isCurrent(myScheduleToken)) {
+                aapsLogger.info(LTag.CORE, "ReducedSplitBolus: superseded by a newer bolus/carbs entry — cancelling remaining ${remainingResidual}U")
+                cancelDoseNote(remainingResidual, "superseded by newer entry")
+                return@postDelayed
+            }
+            val pct = activeProfileSwitchPct()
+            if (pct < 100) {
+                aapsLogger.info(LTag.CORE, "ReducedSplitBolus: profile switch at $pct% (scheduled at $schedulingPct%) — cancelling remaining ${remainingResidual}U")
+                cancelDoseNote(remainingResidual, "profile switch to $pct%")
+                return@postDelayed
+            }
+            if (pumpUnavailable()) {
+                aapsLogger.info(LTag.CORE, "ReducedSplitBolus: pump suspended — cancelling remaining ${remainingResidual}U")
+                cancelDoseNote(remainingResidual, "pump suspended")
+                return@postDelayed
+            }
+            if (loop.runningMode == RM.Mode.SUPER_BOLUS) {
+                aapsLogger.info(LTag.CORE, "ReducedSplitBolus: superbolus active — cancelling remaining ${remainingResidual}U")
+                cancelDoseNote(remainingResidual, "superbolus active")
+                return@postDelayed
+            }
+            if (dateUtil.now() < deliverAt) {
+                scheduleReducedPartsSplitBolus(
+                    remainingResidual, previousPartDose, iobBaselineForNextGap, intervalMins, schedulingPct, myScheduleToken,
+                    deliverAt, retryDeadline, consecutiveUnsafeChecks
+                )
+                return@postDelayed
+            }
+            if (dateUtil.now() > retryDeadline) {
+                aapsLogger.info(LTag.CORE, "ReducedSplitBolus: retry window (60min) exhausted — cancelling remaining ${remainingResidual}U")
+                cancelDoseNote(remainingResidual, "retry timeout exceeded")
+                return@postDelayed
+            }
+            // Live BG safety gate — checked fresh at delivery time via glucoseStatusProvider, not the
+            // wizard's own glucoseStatus field (that was only ever captured once, at calc time). Split
+            // into two cases: missing/stale data (gs == null, e.g. a sensor gap >7min — see
+            // GlucoseStatusCalculatorAutoIsf's allowOldData cutoff) is a DATA problem, not a safety
+            // veto — retry shortly rather than losing the residual to a transient gap. An actual unsafe
+            // reading (BG low or falling) advances the consecutive interval counter below; it cancels
+            // only when it is still unsafe at the third configured split interval.
+            val gs = glucoseStatusProvider.glucoseStatusData
+            if (gs == null) {
+                aapsLogger.info(LTag.CORE, "ReducedSplitBolus: no fresh glucose data — retrying in 2min, remaining ${remainingResidual}U")
+                scheduleReducedPartsSplitBolus(
+                    remainingResidual, previousPartDose, iobBaselineForNextGap, intervalMins, schedulingPct, myScheduleToken,
+                    dateUtil.now() + T.mins(2).msecs(), retryDeadline, consecutiveUnsafeChecks
+                )
+                return@postDelayed
+            }
+            // BG<6.0mmol is unsafe outright, regardless of trend. Between 6.0-8.0mmol a declining trend
+            // is also unsafe (caution zone). At/above 8.0mmol a declining trend alone is NOT unsafe --
+            // added 2026-08-15 after noticing the previous flat OR meant a tiny, noise-level negative
+            // delta (e.g. -0.06mmol) at a comfortably high BG (8.5mmol+) could trip this on its own, and
+            // if a gentle, genuinely-safe decline from a high BG held that sign for 3 consecutive checks
+            // (entirely plausible over ~21min at the default 7min interval), the whole remaining
+            // residual got cancelled despite BG never coming near a genuinely low level. Floor lowered
+            // 7.0 -> 6.0mmol same day, per explicit request.
+            val bgUnsafe = gs.glucose < 108.1 /* 6.0 mmol */ ||
+                (gs.glucose < 144.1 /* 8.0 mmol */ && (gs.delta <= -0.90 /* -0.05 mmol */ || gs.shortAvgDelta <= -0.90 /* -0.05 mmol */))
+            if (bgUnsafe) {
+                val unsafeCheckNumber = consecutiveUnsafeChecks + 1
+                if (unsafeCheckNumber < 3) {
+                    aapsLogger.info(
+                        LTag.CORE,
+                        "ReducedSplitBolus: BG unsafe check $unsafeCheckNumber/3 (g=${gs.glucose} d=${gs.delta} sd=${gs.shortAvgDelta}) — retrying in ${intervalMins}min, remaining ${remainingResidual}U"
+                    )
+                    scheduleReducedPartsSplitBolus(
+                        remainingResidual,
+                        previousPartDose,
+                        iobBaselineForNextGap,
+                        intervalMins,
+                        schedulingPct,
+                        myScheduleToken,
+                        dateUtil.now() + T.mins(intervalMins.toLong()).msecs(),
+                        retryDeadline,
+                        unsafeCheckNumber
+                    )
+                    return@postDelayed
+                }
+                aapsLogger.info(
+                    LTag.CORE,
+                    "ReducedSplitBolus: BG unsafe check 3/3 (g=${gs.glucose} d=${gs.delta} sd=${gs.shortAvgDelta}) — cancelling remaining ${remainingResidual}U"
+                )
+                cancelDoseNote(remainingResidual, "BG safety check failed 3 consecutive intervals")
+                return@postDelayed
+            }
+            val liveIob = currentTotalIob()
+            val iobIncrease = max(0.0, liveIob - iobBaselineForNextGap)
+            val thisDose = Round.roundTo(min(previousPartDose - iobIncrease, remainingResidual), activePlugin.activePump.pumpDescription.bolusStep)
+            if (thisDose <= 0) {
+                aapsLogger.info(LTag.CORE, "ReducedSplitBolus: IOB rose ${iobIncrease}U since last split (baseline ${iobBaselineForNextGap}U, now ${liveIob}U) — next dose would be <=0, retrying next interval, remaining ${remainingResidual}U")
+                scheduleReducedPartsSplitBolus(remainingResidual, previousPartDose, iobBaselineForNextGap, intervalMins, schedulingPct, myScheduleToken, dateUtil.now() + T.mins(intervalMins.toLong()).msecs(), retryDeadline)
+                return@postDelayed
+            }
+            DetailedBolusInfo().apply {
+                eventType = TE.Type.CORRECTION_BOLUS
+                insulin = thisDose
+                notes = "Reduced split bolus part"
+                uel.log(
+                    action = Action.BOLUS,
+                    source = Sources.WizardDialog,
+                    note = notes,
+                    listValues = listOf(ValueWithUnit.Insulin(thisDose))
+                )
+                commandQueue.bolus(this, object : Callback() {
+                    override fun run() {
+                        if (!result.success)
+                            uiInteraction.runAlarm(result.comment, rh.gs(app.aaps.core.ui.R.string.treatmentdeliveryerror), app.aaps.core.ui.R.raw.boluserror)
+                        else {
+                            val newResidual = remainingResidual - thisDose
+                            if (newResidual > 0.0)
+                                scheduleReducedPartsSplitBolus(newResidual, thisDose, liveIob + thisDose, intervalMins, schedulingPct, myScheduleToken, retryDeadline = retryDeadline)
+                        }
+                    }
+                })
+            }
+        }, delayMs)
+    }
+
+    // Protein's/fat's single fixed-time delayed dose (see the call sites, +120min/+180min respectively).
+    // Gated at delivery time on the SAME combined criteria as carb splits: not cancelled (stop press or
+    // superseded by a newer entry), profile% still >=100, pump not suspended, superbolus not active, and
+    // the live BG safety check — any failure skips this one dose entirely (no retry, since there's only
+    // ever this one delivery for this contribution).
+    //
+    // Dose sizing is ALSO IOB-delta reduced, same principle as scheduleReducedPartsSplitBolus: a lot of
+    // SMBs (or anything else) firing between now and this delivery point may have already covered much of
+    // the anticipated protein/fat-driven rise, so iobBaseline (IOB right after the immediate dose was
+    // delivered — shared by both protein's and fat's own call, see the call site) is compared against the
+    // live IOB at delivery time; only a genuine rise reduces the dose, and dropping to <=0 cancels it
+    // entirely (no partial delivery, no retry).
+    private fun scheduleSingleDelayedDose(
+        dose: Double, delayMins: Int, label: String, schedulingPct: Int, iobBaseline: Double, myScheduleToken: Long,
+        deliverAt: Long = dateUtil.now() + T.mins(delayMins.toLong()).msecs()
+    ) {
+        val pollMs = T.mins(2).msecs()
+        val delayMs = min(pollMs, max(1000L, deliverAt - dateUtil.now()))
+        aapsLogger.debug(LTag.CORE, "DelayedDose($label): scheduling ${dose}U in ${delayMs / 1000}s, deliverAt=${dateUtil.timeString(deliverAt)}")
+        Handler(Looper.getMainLooper()).postDelayed({
+            if (BolusProgressData.followUpBolusCancelled) {
+                aapsLogger.info(LTag.CORE, "DelayedDose($label): bolus was stopped — cancelling ${dose}U")
+                cancelDoseNote(dose, "$label dose: bolus stopped")
+                return@postDelayed
+            }
+            if (!ScheduledDoseSupersession.isCurrent(myScheduleToken)) {
+                aapsLogger.info(LTag.CORE, "DelayedDose($label): superseded by a newer bolus/carbs entry — cancelling ${dose}U")
+                cancelDoseNote(dose, "$label dose: superseded by newer entry")
+                return@postDelayed
+            }
+            val pct = activeProfileSwitchPct()
+            if (pct < 100) {
+                aapsLogger.info(LTag.CORE, "DelayedDose($label): profile switch at $pct% (scheduled at $schedulingPct%) — cancelling ${dose}U")
+                cancelDoseNote(dose, "$label dose: profile switch to $pct%")
+                return@postDelayed
+            }
+            if (pumpUnavailable()) {
+                aapsLogger.info(LTag.CORE, "DelayedDose($label): pump suspended — cancelling ${dose}U")
+                cancelDoseNote(dose, "$label dose: pump suspended")
+                return@postDelayed
+            }
+            if (loop.runningMode == RM.Mode.SUPER_BOLUS) {
+                aapsLogger.info(LTag.CORE, "DelayedDose($label): superbolus active — cancelling ${dose}U")
+                cancelDoseNote(dose, "$label dose: superbolus active")
+                return@postDelayed
+            }
+            if (dateUtil.now() < deliverAt) {
+                scheduleSingleDelayedDose(dose, delayMins, label, schedulingPct, iobBaseline, myScheduleToken, deliverAt)
+                return@postDelayed
+            }
+            val gs = glucoseStatusProvider.glucoseStatusData
+            val bgOk = gs != null && gs.glucose >= 126.1 /* 7.0 mmol */ && gs.delta > -0.90 /* -0.05 mmol */ && gs.shortAvgDelta > -0.90 /* -0.05 mmol */
+            if (!bgOk) {
+                aapsLogger.info(LTag.CORE, "DelayedDose($label): BG safety check failed (g=${gs?.glucose} d=${gs?.delta} sd=${gs?.shortAvgDelta}) — cancelling ${dose}U")
+                cancelDoseNote(dose, "$label dose: BG safety check failed")
+                return@postDelayed
+            }
+            val liveIob = currentTotalIob()
+            val iobIncrease = max(0.0, liveIob - iobBaseline)
+            val thisDose = Round.roundTo(dose - iobIncrease, activePlugin.activePump.pumpDescription.bolusStep)
+            if (thisDose <= 0) {
+                aapsLogger.info(LTag.CORE, "DelayedDose($label): IOB rose ${iobIncrease}U since the immediate bolus (baseline ${iobBaseline}U, now ${liveIob}U) — dose would be <=0, cancelling ${dose}U")
+                insertZeroDoseTreatment("Delayed $label dose", iobIncrease)
+                cancelDoseNote(dose, "$label dose: IOB rose ${decimalFormatter.to2Decimal(iobIncrease)}U")
+                return@postDelayed
+            }
+            DetailedBolusInfo().apply {
+                eventType = TE.Type.CORRECTION_BOLUS
+                insulin = thisDose
+                notes = "Delayed $label dose"
+                uel.log(
+                    action = Action.BOLUS,
+                    source = Sources.WizardDialog,
+                    note = notes,
+                    listValues = listOf(ValueWithUnit.Insulin(thisDose))
+                )
+                commandQueue.bolus(this, object : Callback() {
+                    override fun run() {
+                        if (!result.success)
+                            uiInteraction.runAlarm(result.comment, rh.gs(app.aaps.core.ui.R.string.treatmentdeliveryerror), app.aaps.core.ui.R.raw.boluserror)
+                    }
+                })
+            }
+        }, delayMs)
     }
 
     private fun scheduleECarbsFromQuickWizard(ctx: Context, quickWizardEntry: QuickWizardEntry) {

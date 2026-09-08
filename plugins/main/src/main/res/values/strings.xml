@@ -270,6 +270,12 @@
     <string name="overview_show_notes_field_in_dialogs_title">Show notes field in treatment dialogs</string>
     <string name="deliverpartofboluswizard">Bolus wizard performs calculation but only this part of calculated insulin is delivered. Useful with SMB algorithm.</string>
     <string name="deliver_part_of_boluswizard_reset_time">Deliver full bolus (100%) if glycemia is older than</string>
+    <string name="quick_wizard_max_bolus_title">Quick Wizard bolus limit</string>
+    <string name="quick_wizard_max_bolus_this_bolus">Max bolus (this bolus only)</string>
+    <string name="quick_wizard_max_bolus_not_saved">This temporary limit is restored after this Quick Wizard attempt.</string>
+    <string name="quick_wizard_max_bolus_summary">Calculated: %1$.2f U\nAllowed now: %2$.2f U</string>
+    <string name="wizard_split_bolus_title">Enable delayed bolus</string>
+    <string name="wizard_split_bolus_summary">When profile is 50%: deliver the remaining gap ×90% at +10/20/30 min once BGL rising criteria are met. SMBs are blocked during the check window.</string>
     <string name="enable_bolus_advisor">Enable bolus advisor</string>
     <string name="enable_bolus_advisor_summary">Use reminder to start eating later instead of wizard result during high glycemia ("pre-bolus")</string>
     <string name="enablesuperbolus">Enable superbolus in wizard</string>

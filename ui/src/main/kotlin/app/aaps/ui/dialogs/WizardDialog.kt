@@ -21,6 +21,7 @@ import app.aaps.core.data.model.GlucoseUnit
 import app.aaps.core.data.time.T
 import app.aaps.core.interfaces.constraints.ConstraintsChecker
 import app.aaps.core.interfaces.db.PersistenceLayer
+import app.aaps.core.interfaces.iob.GlucoseStatusProvider
 import app.aaps.core.interfaces.iob.IobCobCalculator
 import app.aaps.core.interfaces.logging.AAPSLogger
 import app.aaps.core.interfaces.logging.LTag
@@ -39,6 +40,7 @@ import app.aaps.core.interfaces.utils.Round
 import app.aaps.core.interfaces.utils.SafeParse
 import app.aaps.core.interfaces.utils.fabric.FabricPrivacy
 import app.aaps.core.keys.BooleanKey
+import app.aaps.core.keys.DoubleKey
 import app.aaps.core.keys.IntKey
 import app.aaps.core.keys.interfaces.Preferences
 import app.aaps.core.objects.constraints.ConstraintObject
@@ -60,6 +62,8 @@ import java.text.DecimalFormat
 import javax.inject.Inject
 import javax.inject.Provider
 import kotlin.math.abs
+import kotlin.math.ceil
+import kotlin.math.min
 
 class WizardDialog : DaggerDialogFragment() {
 
@@ -76,6 +80,7 @@ class WizardDialog : DaggerDialogFragment() {
     @Inject lateinit var activePlugin: ActivePlugin
     @Inject lateinit var iobCobCalculator: IobCobCalculator
     @Inject lateinit var persistenceLayer: PersistenceLayer
+    @Inject lateinit var glucoseStatusProvider: GlucoseStatusProvider
     @Inject lateinit var dateUtil: DateUtil
     @Inject lateinit var protectionCheck: ProtectionCheck
     @Inject lateinit var decimalFormatter: DecimalFormatter
@@ -85,6 +90,8 @@ class WizardDialog : DaggerDialogFragment() {
     private var queryingProtection = false
     private var wizard: BolusWizard? = null
     private var calculatedPercentage = 100
+    private var splitBolusIntervalLocal = 3
+    private var splitBolusInitialized = false
     private var calculatedCorrection = 0.0
     private var usePercentage = false
     private var carbsPassedIntoWizard = 0.0
@@ -93,6 +100,22 @@ class WizardDialog : DaggerDialogFragment() {
     private var disposable: CompositeDisposable = CompositeDisposable()
     private var bolusStep = 0.0
     private var _binding: DialogWizardBinding? = null
+
+    // Snapshot of the user's real DoubleKey.SafetyMaxBolus, taken once in onViewCreated before the
+    // max-bolus-override stepper can touch it. Restored unconditionally in onDestroy() (the one
+    // lifecycle hook guaranteed to run on every exit path — OK, Cancel, back, swipe-dismiss, or the
+    // onResume() protection-check auto-cancel), so a temporary raise for this one bolus can never
+    // accidentally stick around for the next one. BolusWizard.doCalc() re-applies the bolus constraint
+    // pipeline (which reads this same key) on every keystroke while the dialog is open, so the override
+    // has to be live in the preference itself — not just checked at confirm time — for the wizard's own
+    // running total/split-bolus display to reflect it.
+    private var originalSafetyMaxBolus = 0.0
+    // Walking Soon pre-tick: leave the box alone once the user has touched it this session.
+    private var walkingSoonUserOverride = false
+    private var applyingWalkingSoonDefault = false
+    // BGL<6.0 drops the this-bolus-only max-bolus stepper to 2.0U. Manual stepper change wins.
+    private var maxBolusLowBgUserOverride = false
+    private var applyingMaxBolusLowBgDefault = false
 
     // This property is only valid between onCreateView and onDestroyView.
     private val binding get() = _binding!!
@@ -128,6 +151,8 @@ class WizardDialog : DaggerDialogFragment() {
         super.onSaveInstanceState(savedInstanceState)
         savedInstanceState.putDouble("bg_input", binding.bgInput.value)
         savedInstanceState.putDouble("carbs_input", binding.carbsInput.value)
+        savedInstanceState.putDouble("protein_input", binding.proteinInput.value)
+        savedInstanceState.putDouble("fat_input", binding.fatInput.value)
         savedInstanceState.putDouble("correction_input", binding.correctionInput.value)
         savedInstanceState.putDouble("carb_time_input", binding.carbTimeInput.value)
     }
@@ -159,6 +184,19 @@ class WizardDialog : DaggerDialogFragment() {
         val maxCorrection = constraintChecker.getMaxBolusAllowed().value()
         bolusStep = activePlugin.activePump.pumpDescription.bolusStep
 
+        // Temporary max-bolus override for this one wizard session only — see originalSafetyMaxBolus's
+        // own doc comment for why the revert lives in onDestroy() rather than here.
+        originalSafetyMaxBolus = preferences.get(DoubleKey.SafetyMaxBolus)
+        binding.maxBolusOverrideInput.setParams(
+            originalSafetyMaxBolus, 0.1, 60.0, bolusStep.takeIf { it > 0.0 } ?: 0.05,
+            decimalFormatter.pumpSupportedBolusFormat(activePlugin.activePump.pumpDescription.bolusStep), false, binding.okcancel.ok
+        )
+        binding.maxBolusOverrideInput.setOnValueChangedListener {
+            if (!applyingMaxBolusLowBgDefault) maxBolusLowBgUserOverride = true
+            preferences.put(DoubleKey.SafetyMaxBolus, binding.maxBolusOverrideInput.value)
+            if (!applyingMaxBolusLowBgDefault) calculateInsulin()
+        }
+
         if (profileFunction.getUnits() == GlucoseUnit.MGDL) {
             binding.bgInput.setParams(
                 savedInstanceState?.getDouble("bg_input")
@@ -173,6 +211,18 @@ class WizardDialog : DaggerDialogFragment() {
         binding.carbsInput.setParams(
             savedInstanceState?.getDouble("carbs_input")
                 ?: 0.0, 0.0, maxCarbs.toDouble(), 1.0, DecimalFormat("0"), false, binding.okcancel.ok, textWatcher
+        )
+        // Protein, folded into insulinFromCarbs as protein/25 carb-equivalent (see BolusWizard.doCalc) — own
+        // fixed 200g upper bound, not tied to the carbs constraint.
+        binding.proteinInput.setParams(
+            savedInstanceState?.getDouble("protein_input")
+                ?: 0.0, 0.0, 200.0, 1.0, DecimalFormat("0"), false, binding.okcancel.ok, textWatcher
+        )
+        // Fat, folded into insulinFromCarbs as fat/11 carb-equivalent (see BolusWizard.doCalc) — same fixed
+        // 200g upper bound as protein.
+        binding.fatInput.setParams(
+            savedInstanceState?.getDouble("fat_input")
+                ?: 0.0, 0.0, 200.0, 1.0, DecimalFormat("0"), false, binding.okcancel.ok, textWatcher
         )
 
         // If there is no BG using % lower that 100% leads to high BGs
@@ -214,6 +264,16 @@ class WizardDialog : DaggerDialogFragment() {
         calculatedPercentage = preferences.get(IntKey.OverviewBolusPercentage)
         binding.percentUsed.text = rh.gs(app.aaps.core.ui.R.string.format_percent, calculatedPercentage)
         binding.percentUsed.visibility = (calculatedPercentage != 100 || usePercentage).toVisibility()
+
+        // Walking Soon default: some movement (steps60>100) AND BGL<6.0, not rising fast.
+        // Sitting still never pre-ticks. Manual tick covers "walking soon" while quiet.
+        // Re-applied from calculateInsulin when carbs/BG change, unless the user touched the box.
+        applyWalkingSoonDefault(
+            carbs = (savedInstanceState?.getDouble("carbs_input") ?: carbsPassedIntoWizard).toInt(),
+            protein = savedInstanceState?.getDouble("protein_input")?.toInt() ?: 0,
+            fat = savedInstanceState?.getDouble("fat_input")?.toInt() ?: 0,
+            bgInput = savedInstanceState?.getDouble("bg_input") ?: 0.0
+        )
         // ok button
         binding.okcancel.ok.setOnClickListener {
             if (okClicked) {
@@ -221,6 +281,11 @@ class WizardDialog : DaggerDialogFragment() {
             } else {
                 okClicked = true
                 calculateInsulin()
+                wizard?.manualSplitBolusEnabled = binding.splitBolusCheckbox.isChecked
+                wizard?.manualSplitBolusIntervalMins = binding.splitBolusIntervalInput.value.toInt().coerceIn(1, 60)
+                // walkingSoon itself is NOT set here (unlike manualSplitBolusEnabled above): it has to be
+                // known at calculateInsulin()'s doCalc() call (below/live via onCheckedChanged) since it
+                // changes the CALCULATED total, not just how an already-calculated dose gets delivered.
                 context?.let { context ->
                     wizard?.confirmAndExecute(context)
                 }
@@ -245,6 +310,10 @@ class WizardDialog : DaggerDialogFragment() {
         binding.iobCheckbox.setOnCheckedChangeListener(::onCheckedChanged)
         binding.bgTrendCheckbox.setOnCheckedChangeListener(::onCheckedChanged)
         binding.sbCheckbox.setOnCheckedChangeListener(::onCheckedChanged)
+        binding.walkingSoonCheckbox.setOnCheckedChangeListener { _, _ ->
+            if (!applyingWalkingSoonDefault) walkingSoonUserOverride = true
+            calculateInsulin()
+        }
 
         val showCalc = preferences.get(BooleanKey.WizardCalculationVisible)
         binding.delimiter.visibility = showCalc.toVisibility()
@@ -294,6 +363,8 @@ class WizardDialog : DaggerDialogFragment() {
     private fun setA11yLabels() {
         binding.bgInputLabel.labelFor = binding.bgInput.editTextId
         binding.carbsInputLabel.labelFor = binding.carbsInput.editTextId
+        binding.proteinInputLabel.labelFor = binding.proteinInput.editTextId
+        binding.fatInputLabel.labelFor = binding.fatInput.editTextId
         binding.correctionInputLabel.labelFor = binding.correctionInput.editTextId
         binding.carbTimeInputLabel.labelFor = binding.carbTimeInput.editTextId
     }
@@ -305,6 +376,10 @@ class WizardDialog : DaggerDialogFragment() {
 
     override fun onDestroy() {
         super.onDestroy()
+        // Unconditional revert of the max-bolus override — runs on every exit path (OK, Cancel, back,
+        // swipe-dismiss, or the onResume() protection-check auto-cancel), so a temporary raise for this
+        // one bolus can never accidentally stick around for the next one.
+        preferences.put(DoubleKey.SafetyMaxBolus, originalSafetyMaxBolus)
         disposable.clear()
         handler.removeCallbacksAndMessages(null)
         handler.looper.quitSafely()
@@ -423,6 +498,48 @@ class WizardDialog : DaggerDialogFragment() {
         }
     }
 
+    // steps60>100 = some movement (Usual2 / UsuIP band), not the 1000 sustained-walk cutoff.
+    // AND BGL<6.0 (29 Aug intention). Not rising fast. Quiet meals stay off. carbs/protein/fat
+    // unused here; kept so calculateInsulin can re-apply when those fields change. Manual
+    // tick/untick wins for the rest of the dialog.
+    @Suppress("UNUSED_PARAMETER")
+    private fun computeWalkingSoonDefault(carbs: Int, protein: Int, fat: Int, bgInput: Double): Boolean {
+        val recentSteps60 = persistenceLayer.getStepsCountFromTimeToTime(dateUtil.now() - T.mins(60).msecs(), dateUtil.now())
+            .maxByOrNull { it.timestamp }?.steps60min ?: 0
+        val gs = glucoseStatusProvider.getGlucoseStatusData()
+        val notRisingFast = (gs?.delta ?: 0.0) <= 0.9 /* +0.05 mmol/5min */
+        val someMovement = recentSteps60 > 100
+        val bgMgdl = if (bgInput > 0.0) profileUtil.convertToMgdl(bgInput, profileFunction.getUnits())
+        else gs?.glucose ?: 999.0
+        val low = bgMgdl < 108.1 /* 6.0 mmol */
+        return someMovement && low && notRisingFast
+    }
+
+    private fun applyWalkingSoonDefault(carbs: Int, protein: Int, fat: Int, bgInput: Double) {
+        if (walkingSoonUserOverride || applyingWalkingSoonDefault) return
+        val want = computeWalkingSoonDefault(carbs, protein, fat, bgInput)
+        if (binding.walkingSoonCheckbox.isChecked == want) return
+        applyingWalkingSoonDefault = true
+        binding.walkingSoonCheckbox.isChecked = want
+        applyingWalkingSoonDefault = false
+    }
+
+    // Temporary max-bolus stepper only. Preference is reverted in onDestroy. If the standing
+    // SafetyMaxBolus is already below 2.0, leave it — this only decreases. BGL>=6.0 restores
+    // the session snapshot unless the user has touched the stepper.
+    private fun applyMaxBolusLowBgDefault(bgInput: Double) {
+        if (maxBolusLowBgUserOverride || applyingMaxBolusLowBgDefault) return
+        val gs = glucoseStatusProvider.getGlucoseStatusData()
+        val bgMgdl = if (bgInput > 0.0) profileUtil.convertToMgdl(bgInput, profileFunction.getUnits())
+        else gs?.glucose ?: 999.0
+        val want = if (bgMgdl < 108.1 /* 6.0 mmol */) min(originalSafetyMaxBolus, 2.0) else originalSafetyMaxBolus
+        if (abs(binding.maxBolusOverrideInput.value - want) < 0.001) return
+        applyingMaxBolusLowBgDefault = true
+        binding.maxBolusOverrideInput.value = want
+        preferences.put(DoubleKey.SafetyMaxBolus, want)
+        applyingMaxBolusLowBgDefault = false
+    }
+
     @SuppressLint("SetTextI18n")
     private fun calculateInsulin() {
         val profileStore = activePlugin.activeProfileSource.profile ?: return // not initialized yet
@@ -440,6 +557,10 @@ class WizardDialog : DaggerDialogFragment() {
         val usePercentage = binding.correctionPercent.isChecked
         var bg = SafeParse.stringToDouble(binding.bgInput.text)
         val carbs = SafeParse.stringToInt(binding.carbsInput.text)
+        val protein = SafeParse.stringToInt(binding.proteinInput.text)
+        val fat = SafeParse.stringToInt(binding.fatInput.text)
+        applyWalkingSoonDefault(carbs, protein, fat, bg)
+        applyMaxBolusLowBgDefault(bg)
         val correction = if (!usePercentage) {
             if (Round.roundTo(calculatedCorrection, bolusStep) == SafeParse.stringToDouble(binding.correctionInput.text))
                 calculatedCorrection
@@ -486,7 +607,10 @@ class WizardDialog : DaggerDialogFragment() {
             binding.notesLayout.notes.text.toString(),
             carbTime,
             usePercentage = usePercentage,
-            totalPercentage = percentageCorrection.toDouble()
+            totalPercentage = percentageCorrection.toDouble(),
+            protein = protein,
+            fat = fat,
+            walkingSoon = binding.walkingSoonCheckbox.isChecked
         )
 
         wizard?.let { wizard ->
@@ -525,8 +649,11 @@ class WizardDialog : DaggerDialogFragment() {
 
             if (wizard.calculatedTotalInsulin > 0.0 || carbsAfterConstraint > 0.0) {
                 val insulinText =
-                    if (wizard.calculatedTotalInsulin > 0.0) rh.gs(app.aaps.core.ui.R.string.format_insulin_units, wizard.calculatedTotalInsulin)
-                        .formatColor(context, rh, app.aaps.core.ui.R.attr.bolusColor) else ""
+                    if (wizard.calculatedTotalInsulin > 0.0) {
+                        val units = rh.gs(app.aaps.core.ui.R.string.format_insulin_units, wizard.calculatedTotalInsulin)
+                            .formatColor(context, rh, app.aaps.core.ui.R.attr.bolusColor)
+                        if (wizard.wizardRiseBoostApplied) "$units Wz133" else units
+                    } else ""
                 val carbsText = if (carbsAfterConstraint > 0.0) rh.gs(app.aaps.core.objects.R.string.format_carbs, carbsAfterConstraint).formatColor(
                     context, rh, app.aaps.core.ui.R.attr
                         .carbsColor
@@ -534,12 +661,73 @@ class WizardDialog : DaggerDialogFragment() {
                 binding.total.text = HtmlHelper.fromHtml(rh.gs(R.string.result_insulin_carbs, insulinText, carbsText))
                 binding.okcancel.ok.visibility = View.VISIBLE
             } else {
-                binding.total.text = HtmlHelper.fromHtml(rh.gs(R.string.missing_carbs, wizard.carbsEquivalent.toInt()).formatColor(context, rh, app.aaps.core.ui.R.attr.carbsColor))
-                binding.okcancel.ok.visibility = View.INVISIBLE
+                // IOB covers everything — show 0 U and keep OK visible so the result is recorded
+                val zeroText = rh.gs(app.aaps.core.ui.R.string.format_insulin_units, 0.0)
+                    .formatColor(context, rh, app.aaps.core.ui.R.attr.bolusColor)
+                binding.total.text = HtmlHelper.fromHtml(rh.gs(R.string.result_insulin_carbs, zeroText, ""))
+                binding.okcancel.ok.visibility = View.VISIBLE
             }
             binding.percentUsed.text = rh.gs(app.aaps.core.ui.R.string.format_percent, wizard.percentageCorrection)
             calculatedPercentage = wizard.calculatedPercentage
             calculatedCorrection = wizard.calculatedCorrection
+
+            // Split bolus controls: show when profile% = 100 (feature may apply)
+            val maxBolus = constraintChecker.getMaxBolusAllowed().value()
+            val p = profileFunction.getProfile()
+            val activeProfileSwitchPct = if (p is ProfileSealed.EPS) p.value.originalPercentage else p?.percentage ?: 100
+            val splitFeatureAvailable = preferences.get(BooleanKey.ApsAutoIsfSplitBolusEnabled) && activeProfileSwitchPct == 100 && wizard.calculatedTotalInsulin > maxBolus && maxBolus > 0
+            if (splitFeatureAvailable) {
+                if (!splitBolusInitialized) {
+                    splitBolusInitialized = true
+                    splitBolusIntervalLocal = preferences.get(IntKey.ApsAutoIsfSplitBolusInterval)
+                    binding.splitBolusCheckbox.isChecked = true
+                    binding.splitBolusIntervalInput.setParams(
+                        splitBolusIntervalLocal.toDouble(), 1.0, 60.0, 1.0, java.text.DecimalFormat("0"), false, binding.okcancel.ok, null
+                    )
+                    binding.splitBolusIntervalInput.value = splitBolusIntervalLocal.toDouble()
+                    binding.splitBolusCheckbox.setOnCheckedChangeListener { _, _ -> calculateInsulin() }
+                    binding.splitBolusIntervalInput.setOnValueChangedListener { calculateInsulin() }
+                }
+                binding.splitBolusRow.visibility = android.view.View.VISIBLE
+                if (binding.splitBolusCheckbox.isChecked) {
+                    val intervalMins = binding.splitBolusIntervalInput.value.toInt().coerceIn(1, 60)
+                    val numParts = ceil(wizard.calculatedTotalInsulin / maxBolus).toInt()
+                    val fullParts = numParts - 1
+                    val lastPartDose = Round.roundTo(wizard.calculatedTotalInsulin - fullParts * maxBolus, bolusStep)
+                    val partSize = Round.roundTo(maxBolus, bolusStep)
+                    val infoText = if (lastPartDose < partSize)
+                        "Split: ${fullParts}× ${decimalFormatter.to2Decimal(partSize)}U + ${decimalFormatter.to2Decimal(lastPartDose)}U every ${intervalMins}min — SMBs allowed, IOB rise deducted"
+                    else
+                        "Split: ${numParts}× ${decimalFormatter.to2Decimal(partSize)}U every ${intervalMins}min — SMBs allowed, IOB rise deducted"
+                    binding.splitBolusInfo.text = infoText
+                    binding.splitBolusInfo.visibility = android.view.View.VISIBLE
+                } else {
+                    binding.splitBolusInfo.visibility = android.view.View.GONE
+                }
+            } else {
+                binding.splitBolusRow.visibility = android.view.View.GONE
+                binding.splitBolusInfo.visibility = android.view.View.GONE
+                splitBolusInitialized = false
+            }
+
+            // Protein's/fat's own projected delayed doses (see BolusWizard's scheduleSingleDelayedDose) —
+            // independent of carb-splitting above, shown whenever either amount is present. Projected
+            // amounts are the FULL pre-IOB-delta figures; the actual delivered amount at 2h/3h may end up
+            // lower (or the dose skipped entirely) depending on how much IOB has risen by then.
+            if (wizard.insulinFromProteinOnly > 0.0 || wizard.insulinFromFatOnly > 0.0) {
+                val infoText = when {
+                    wizard.insulinFromProteinOnly > 0.0 && wizard.insulinFromFatOnly > 0.0 ->
+                        "Protein ${decimalFormatter.to2Decimal(wizard.insulinFromProteinOnly)}U and Fat ${decimalFormatter.to2Decimal(wizard.insulinFromFatOnly)}U split at 2 and 3 hours, less IOB rise"
+                    wizard.insulinFromProteinOnly > 0.0 ->
+                        "Protein ${decimalFormatter.to2Decimal(wizard.insulinFromProteinOnly)}U split at 2 hours, less IOB rise"
+                    else ->
+                        "Fat ${decimalFormatter.to2Decimal(wizard.insulinFromFatOnly)}U split at 3 hours, less IOB rise"
+                }
+                binding.proteinFatDelayInfo.text = infoText
+                binding.proteinFatDelayInfo.visibility = android.view.View.VISIBLE
+            } else {
+                binding.proteinFatDelayInfo.visibility = android.view.View.GONE
+            }
         }
 
     }

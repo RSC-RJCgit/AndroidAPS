@@ -51,6 +51,7 @@ import app.aaps.core.interfaces.utils.Round
 import app.aaps.core.keys.BooleanKey
 import app.aaps.core.keys.DoubleKey
 import app.aaps.core.keys.IntKey
+import app.aaps.core.keys.LongNonKey
 import app.aaps.core.keys.IntentKey
 import app.aaps.core.keys.UnitDoubleKey
 import app.aaps.core.keys.interfaces.Preferences
@@ -465,7 +466,13 @@ open class OpenAPSSMBPlugin @Inject constructor(
             insulinDivisor = dynIsfResult.insulinDivisor,
             TDD = dynIsfResult.tdd ?: 0.0
         )
-        val microBolusAllowed = constraintsChecker.isSMBModeEnabled(ConstraintObject(tempBasalFallback.not(), aapsLogger)).also { inputConstraints.copyReasons(it) }.value()
+        val delayedBolusBlockUntil = preferences.get(LongNonKey.DelayedBolusBlockSmbUntil)
+        val microBolusAllowed = if (delayedBolusBlockUntil > dateUtil.now()) {
+            inputConstraints.copyReasons(ConstraintObject(false, aapsLogger).also { it.set(false, "Delayed bolus active — SMBs blocked until ${dateUtil.timeString(delayedBolusBlockUntil)}", this) })
+            false
+        } else {
+            constraintsChecker.isSMBModeEnabled(ConstraintObject(tempBasalFallback.not(), aapsLogger)).also { inputConstraints.copyReasons(it) }.value()
+        }
         val flatBGsDetected = bgQualityCheck.state == BgQualityCheck.State.FLAT
 
         aapsLogger.debug(LTag.APS, ">>> Invoking determine_basal SMB <<<")

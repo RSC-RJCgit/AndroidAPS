@@ -97,7 +97,9 @@ import app.aaps.core.objects.extensions.directionToIcon
 import app.aaps.core.objects.extensions.displayText
 import app.aaps.core.objects.extensions.round
 import app.aaps.core.objects.profile.ProfileSealed
+import app.aaps.core.objects.wizard.BolusWizard
 import app.aaps.core.objects.wizard.QuickWizard
+import app.aaps.core.objects.wizard.QuickWizardEntry
 import app.aaps.core.ui.UIRunnable
 import app.aaps.core.ui.dialogs.OKDialog
 import app.aaps.core.ui.elements.SingleClickButton
@@ -105,6 +107,7 @@ import app.aaps.core.ui.extensions.runOnUiThread
 import app.aaps.core.ui.extensions.toVisibility
 import app.aaps.core.ui.extensions.toVisibilityKeepSpace
 import app.aaps.plugins.main.R
+import app.aaps.plugins.main.databinding.DialogQuickWizardMaxBolusBinding
 import app.aaps.plugins.main.databinding.OverviewFragmentBinding
 import app.aaps.plugins.main.general.overview.graphData.GraphData
 import app.aaps.plugins.main.general.overview.notifications.NotificationStore
@@ -177,6 +180,8 @@ class OverviewFragment : DaggerFragment(), View.OnClickListener, OnLongClickList
     private var lastUserAction = ""
 
     private var _binding: OverviewFragmentBinding? = null
+    private var quickWizardMaxBolusDialog: androidx.appcompat.app.AlertDialog? = null
+    private var quickWizardOriginalSafetyMaxBolus: Double? = null
 
     // This property is only valid between onCreateView and
     // onDestroyView.
@@ -412,6 +417,9 @@ class OverviewFragment : DaggerFragment(), View.OnClickListener, OnLongClickList
 
     override fun onDestroy() {
         super.onDestroy()
+        quickWizardMaxBolusDialog?.dismiss()
+        quickWizardMaxBolusDialog = null
+        restoreQuickWizardSafetyMaxBolus()
         handler.removeCallbacksAndMessages(null)
         handler.looper.quitSafely()
     }
@@ -553,7 +561,6 @@ class OverviewFragment : DaggerFragment(), View.OnClickListener, OnLongClickList
         val actualBg = iobCobCalculator.ads.actualBg()
         val profile = profileFunction.getProfile()
         val profileName = profileFunction.getProfileName()
-        val pump = activePlugin.activePump
         val quickWizardEntry = quickWizard.getActive()
         if (quickWizardEntry != null && actualBg != null && profile != null) {
             binding.buttonsLayout.quickWizardButton.visibility = View.VISIBLE
@@ -561,14 +568,80 @@ class OverviewFragment : DaggerFragment(), View.OnClickListener, OnLongClickList
             if (wizard.calculatedTotalInsulin > 0.0 && quickWizardEntry.carbs() > 0.0) {
                 val carbsAfterConstraints = constraintChecker.applyCarbsConstraints(ConstraintObject(quickWizardEntry.carbs(), aapsLogger)).value()
                 activity?.let {
-                    if (abs(wizard.insulinAfterConstraints - wizard.calculatedTotalInsulin) >= pump.pumpDescription.pumpType.determineCorrectBolusStepSize(wizard.insulinAfterConstraints) || carbsAfterConstraints != quickWizardEntry.carbs()) {
+                    if (carbsAfterConstraints != quickWizardEntry.carbs()) {
                         OKDialog.show(it, rh.gs(app.aaps.core.ui.R.string.treatmentdeliveryerror), rh.gs(R.string.constraints_violation) + "\n" + rh.gs(R.string.change_your_input))
                         return
                     }
-                    wizard.confirmAndExecute(it, quickWizardEntry)
+                    val maxBolusAllowed = constraintChecker.getMaxBolusAllowed().value()
+                    if (wizard.calculatedTotalInsulin > maxBolusAllowed && maxBolusAllowed > 0.0) {
+                        showQuickWizardMaxBolusDialog(it, quickWizardEntry)
+                    } else {
+                        wizard.confirmAndExecute(it, quickWizardEntry)
+                    }
                 }
             }
         }
+    }
+
+    private fun showQuickWizardMaxBolusDialog(
+        activity: androidx.fragment.app.FragmentActivity,
+        quickWizardEntry: QuickWizardEntry
+    ) {
+        quickWizardMaxBolusDialog?.dismiss()
+        restoreQuickWizardSafetyMaxBolus()
+
+        val originalMaxBolus = preferences.get(DoubleKey.SafetyMaxBolus)
+        quickWizardOriginalSafetyMaxBolus = originalMaxBolus
+        val dialogBinding = DialogQuickWizardMaxBolusBinding.inflate(layoutInflater)
+        val bolusStep = activePlugin.activePump.pumpDescription.bolusStep.takeIf { it > 0.0 } ?: 0.05
+
+        fun recalculateAndShowSummary(): BolusWizard? {
+            val currentProfile = profileFunction.getProfile() ?: return null
+            val currentBg = iobCobCalculator.ads.actualBg() ?: return null
+            val recalculated = quickWizardEntry.doCalc(currentProfile, profileFunction.getProfileName(), currentBg)
+            dialogBinding.summary.text = rh.gs(
+                R.string.quick_wizard_max_bolus_summary,
+                recalculated.calculatedTotalInsulin,
+                recalculated.insulinAfterConstraints
+            )
+            return recalculated
+        }
+
+        dialogBinding.maxBolusInput.setParams(
+            originalMaxBolus,
+            0.1,
+            60.0,
+            bolusStep,
+            decimalFormatter.pumpSupportedBolusFormat(activePlugin.activePump.pumpDescription.bolusStep),
+            false,
+            null
+        )
+        dialogBinding.maxBolusInput.setOnValueChangedListener {
+            preferences.put(DoubleKey.SafetyMaxBolus, dialogBinding.maxBolusInput.value)
+            recalculateAndShowSummary()
+        }
+        recalculateAndShowSummary()
+
+        quickWizardMaxBolusDialog = androidx.appcompat.app.AlertDialog.Builder(activity)
+            .setTitle(rh.gs(R.string.quick_wizard_max_bolus_title))
+            .setView(dialogBinding.root)
+            .setNegativeButton(app.aaps.core.ui.R.string.cancel, null)
+            .setPositiveButton(app.aaps.core.ui.R.string.ok) { _, _ ->
+                recalculateAndShowSummary()?.confirmAndExecute(activity, quickWizardEntry)
+            }
+            .create()
+            .also { dialog ->
+                dialog.setOnDismissListener {
+                    restoreQuickWizardSafetyMaxBolus()
+                    quickWizardMaxBolusDialog = null
+                }
+                dialog.show()
+            }
+    }
+
+    private fun restoreQuickWizardSafetyMaxBolus() {
+        quickWizardOriginalSafetyMaxBolus?.let { preferences.put(DoubleKey.SafetyMaxBolus, it) }
+        quickWizardOriginalSafetyMaxBolus = null
     }
 
     @SuppressLint("SetTextI18n")
